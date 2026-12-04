@@ -1,5 +1,6 @@
 # Esta API se ejecuta en el computador. Recibe JPEG de la ESP32-CAM,
 # localiza y lee la placa, consulta SQLite y publica la decisión para Node-RED.
+import asyncio
 import csv
 import json
 import logging
@@ -10,14 +11,19 @@ import sqlite3
 import subprocess
 import tempfile
 from contextlib import asynccontextmanager, closing
+from datetime import datetime
 from io import BytesIO
 from itertools import combinations
+from math import isfinite
 from pathlib import Path
+from statistics import mean
 from threading import Lock
 from time import perf_counter
 from typing import Annotated, Literal
+from uuid import uuid4
 
 import cv2
+import httpx
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
@@ -51,8 +57,16 @@ PLACAS_DB = Path(os.getenv(
     "PLACAS_DB", str(Path.home() / "Desktop" / "ProyectoPlacas" / "placas.db")
 )).expanduser().resolve()
 EVIDENCIAS_DIR = Path(os.getenv("EVIDENCIAS_DIR", str(PLACAS_DB.parent / "evidencias_api"))).expanduser().resolve()
+FOTOGRAMAS_VACIOS_PARA_REARMAR = 3
+ESPERA_EVIDENCIA_INCONCLUSA_S = 2.0
+COLUMNAS_METRICAS_AUTO = (
+    "hora_inicio", "intento", "intervalo_intentos_ms", "estado", "captura_id", "jpeg_ms", "jpeg_bytes",
+    "ancho", "alto", "procesamiento_ms", "cajas", "decision", "detalle", "evento_id", "guardado_ms",
+    "evidencia_completa", "mqtt_ms", "mqtt_ok", "ciclo_ms",
+)
 
 logger = logging.getLogger(__name__)
+logger_auto = logging.getLogger("uvicorn.error.placas.auto")
 # Las peticiones comparten los modelos cargados al iniciar el servidor.
 bloqueo_detector = Lock()
 bloqueo_easyocr = Lock()
@@ -104,6 +118,53 @@ class DiagnosticoCaptura:
             logger.warning("No se pudo guardar toda la evidencia de %s: %s", captura_id, error)
             return {"carpeta": carpeta.name if carpeta else None, "completa": False}
         return {"carpeta": carpeta.name, "completa": True}
+
+
+class PasoAutomatico:
+    """Selecciona la evidencia que se guarda durante un paso por la cámara."""
+
+    def __init__(self):
+        self.placas = set()
+        self.vacios_seguidos = 0
+        self.pendiente: tuple[dict, DiagnosticoCaptura] | None = None
+        self.inicio_lectura = 0.0
+        self.inconclusa_guardada = False
+
+    def tomar_inconclusa(self):
+        evidencia, self.pendiente = self.pendiente, None
+        self.inconclusa_guardada = evidencia is not None
+        return evidencia
+
+    def observar(self, decision: dict, diagnostico: DiagnosticoCaptura):
+        if not diagnostico.detecciones[-1]["cajas"]:
+            self.vacios_seguidos += 1
+            if self.vacios_seguidos == FOTOGRAMAS_VACIOS_PARA_REARMAR:
+                self.placas.clear()
+                evidencia = self.tomar_inconclusa()
+                self.inconclusa_guardada = False
+                return evidencia
+            return None
+
+        self.vacios_seguidos = 0
+        if decision["decision"] != "NO CONCLUYENTE":
+            placa = decision["placa"]
+            self.pendiente = None
+            if placa in self.placas:
+                return None
+            self.placas.add(placa)
+            return decision, diagnostico
+
+        if self.placas or self.inconclusa_guardada:
+            return None
+        ahora = perf_counter()
+        if self.pendiente is None:
+            self.pendiente = decision, diagnostico
+            self.inicio_lectura = ahora
+        elif (decision["confianza_detector"] or 0) > (self.pendiente[0]["confianza_detector"] or 0):
+            self.pendiente = decision, diagnostico
+        if ahora - self.inicio_lectura >= ESPERA_EVIDENCIA_INCONCLUSA_S:
+            return self.tomar_inconclusa()
+        return None
 
 
 def ejecutar_tesseract(ejecutable: str, argumentos: list[str], imagen: bytes | None = None) -> str:
@@ -184,7 +245,24 @@ async def lifespan(app: FastAPI):
         except (ImportError, OSError, RuntimeError) as error:
             raise RuntimeError("PLACAS_OCR_LATERAL requiere EasyOCR y sus pesos en inglés instalados.") from error
         logger.info("Verificación lateral con Tesseract y EasyOCR habilitada.")
-    yield
+    camara = os.getenv("PLACAS_CAMARA_URL", "").strip()
+    if not camara:
+        yield
+        return
+
+    url = httpx.URL(camara)
+    if url.scheme != "http" or not url.host or url.userinfo or url.path != "/" or url.query or url.fragment:
+        raise RuntimeError("Usa la URL base de CameraWebServer en PLACAS_CAMARA_URL, por ejemplo http://192.168.1.65.")
+    intervalo = float(os.getenv("PLACAS_AUTO_INTERVALO_S", "0.5"))
+    if not isfinite(intervalo) or intervalo <= 0:
+        raise RuntimeError("PLACAS_AUTO_INTERVALO_S debe ser un número de segundos mayor que cero.")
+    detener = asyncio.Event()
+    tarea = asyncio.create_task(capturar_automaticamente(app, url.copy_with(path="/capture"), intervalo, detener))
+    try:
+        yield
+    finally:
+        detener.set()
+        await tarea
 
 
 app = FastAPI(title="Reconocimiento de placas", lifespan=lifespan)
@@ -793,6 +871,74 @@ def consultar_placa(placa: str, confianza: float, resultado: dict, motivo: str) 
     return resultado
 
 
+async def analizar_captura(
+    app: FastAPI, captura_id: str, contenido: bytearray, *, automatica: bool = False,
+) -> tuple[dict, DiagnosticoCaptura]:
+    # Este tiempo empieza tras recibir el JPEG y termina al decidir.
+    inicio = perf_counter()
+    diagnostico = DiagnosticoCaptura()
+    fastplate = app.state.fastplate
+    try:
+        resultado = await run_in_threadpool(
+            procesar_captura, app.state.detector, app.state.tesseract, contenido, diagnostico,
+            app.state.lector_lateral, fastplate=fastplate,
+        )
+    except Exception as error:
+        if not automatica and diagnostico.original is not None:
+            motivo = error.detail if isinstance(error, HTTPException) else type(error).__name__
+            await run_in_threadpool(diagnostico.guardar, captura_id, {"captura_id": captura_id, "error": motivo})
+        raise
+    motor = "fastplate" if fastplate is not None else "tesseract"
+    if diagnostico.rescate_lateral and diagnostico.rescate_lateral["estado"] == "confirmada":
+        motor = "tesseract+easyocr"
+    decision = {
+        "captura_id": captura_id,
+        **resultado,
+        "ocr": motor,
+        "simulada": False,
+        "procesamiento_ms": round((perf_counter() - inicio) * 1000, 1),
+    }
+    if automatica:
+        decision["origen"] = "automatico"
+    return decision, diagnostico
+
+
+async def registrar_captura(
+    decision: dict, diagnostico: DiagnosticoCaptura, *, metricas: dict | None = None,
+) -> None:
+    captura_id = decision["captura_id"]
+    # Primero guarda la evidencia. Después publica el resultado y la referencia a la carpeta.
+    inicio = perf_counter()
+    decision["evidencia"] = await run_in_threadpool(diagnostico.guardar, captura_id, decision)
+    if metricas is not None:
+        metricas.update(
+            evento_id=captura_id, guardado_ms=round((perf_counter() - inicio) * 1000, 1),
+            evidencia_completa=decision["evidencia"]["completa"],
+        )
+    inicio = perf_counter()
+    try:
+        await run_in_threadpool(
+            publish.single,
+            TOPIC_DECISIONES,
+            payload=json.dumps(decision),
+            qos=1,
+            retain=False,
+            hostname=MQTT_HOST,
+            port=MQTT_PORT,
+        )
+    except (OSError, MQTTException) as error:
+        if metricas is not None:
+            metricas["mqtt_ok"] = False
+        logger.warning("Error al publicar %s: %s", captura_id, error)
+        raise HTTPException(503, "No se pudo publicar la decisión en Mosquitto.") from error
+    else:
+        if metricas is not None:
+            metricas["mqtt_ok"] = True
+    finally:
+        if metricas is not None:
+            metricas["mqtt_ms"] = round((perf_counter() - inicio) * 1000, 1)
+
+
 @app.post("/capturas")
 async def recibir_captura(
     request: Request,
@@ -810,44 +956,158 @@ async def recibir_captura(
             raise HTTPException(413, "El JPEG supera los 5 MiB.")
         contenido.extend(bloque)
 
-    # Este tiempo empieza tras recibir el JPEG y termina al decidir.
-    inicio = perf_counter()
-    diagnostico = DiagnosticoCaptura()
-    fastplate = request.app.state.fastplate
-    try:
-        resultado = await run_in_threadpool(
-            procesar_captura, request.app.state.detector, request.app.state.tesseract, contenido, diagnostico,
-            request.app.state.lector_lateral, fastplate=fastplate,
-        )
-    except Exception as error:
-        if diagnostico.original is not None:
-            motivo = error.detail if isinstance(error, HTTPException) else type(error).__name__
-            await run_in_threadpool(diagnostico.guardar, captura_id, {"captura_id": captura_id, "error": motivo})
-        raise
-    motor = "fastplate" if fastplate is not None else "tesseract"
-    if diagnostico.rescate_lateral and diagnostico.rescate_lateral["estado"] == "confirmada":
-        motor = "tesseract+easyocr"
-    decision = {
-        "captura_id": captura_id,
-        **resultado,
-        "ocr": motor,
-        "simulada": False,
-        "procesamiento_ms": round((perf_counter() - inicio) * 1000, 1),
-    }
-    # Primero guarda la evidencia. Después publica el resultado y la referencia a la carpeta.
-    decision["evidencia"] = await run_in_threadpool(diagnostico.guardar, captura_id, decision)
-    try:
-        await run_in_threadpool(
-            publish.single,
-            TOPIC_DECISIONES,
-            payload=json.dumps(decision),
-            qos=1,
-            retain=False,
-            hostname=MQTT_HOST,
-            port=MQTT_PORT,
-        )
-    except (OSError, MQTTException) as error:
-        logger.warning("Error al publicar %s: %s", captura_id, error)
-        raise HTTPException(503, "No se pudo publicar la decisión en Mosquitto.") from error
-
+    decision, diagnostico = await analizar_captura(request.app, captura_id, contenido)
+    await registrar_captura(decision, diagnostico)
     return decision
+
+
+async def pedir_fotograma(cliente: httpx.AsyncClient, url: httpx.URL) -> tuple[bytearray, str | None]:
+    async with cliente.stream("GET", url, headers={"Cache-Control": "no-cache"}) as respuesta:
+        respuesta.raise_for_status()
+        tipo = respuesta.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if tipo != "image/jpeg":
+            raise HTTPException(415, "La cámara no devolvió un JPEG en /capture.")
+        contenido = bytearray()
+        async for bloque in respuesta.aiter_bytes():
+            if len(contenido) + len(bloque) > MAX_JPEG_BYTES:
+                raise HTTPException(413, "El JPEG de la cámara supera los 5 MiB.")
+            contenido.extend(bloque)
+        return contenido, respuesta.headers.get("x-timestamp")
+
+
+async def registrar_automatica(
+    decision: dict, diagnostico: DiagnosticoCaptura, *, metricas: dict | None = None,
+) -> None:
+    try:
+        await registrar_captura(decision, diagnostico, metricas=metricas)
+    except HTTPException as error:
+        logger_auto.warning("%s: %s", decision["captura_id"], error.detail)
+    referencia = decision["evidencia"]
+    logger_auto.info(
+        "%s: %s | evidencia: %s%s", decision["captura_id"], decision["decision"],
+        referencia["carpeta"] or "sin carpeta", "" if referencia["completa"] else " (incompleta)",
+    )
+
+
+def escribir_metricas_auto(archivo: Path, filas: list[dict]) -> None:
+    archivo.parent.mkdir(parents=True, exist_ok=True)
+    with archivo.open("a", encoding="utf-8-sig", newline="") as salida:
+        csv_sesion = csv.DictWriter(salida, fieldnames=COLUMNAS_METRICAS_AUTO, delimiter=";")
+        if salida.tell() == 0:
+            csv_sesion.writeheader()
+        csv_sesion.writerows(filas)
+
+
+async def informar_metricas_auto(archivo: Path, filas: list[dict]) -> None:
+    # Escribe por lotes para reducir el trabajo de disco en el ciclo de captura.
+    try:
+        await run_in_threadpool(escribir_metricas_auto, archivo, filas)
+    except OSError as error:
+        logger_auto.warning("No se pudieron escribir las métricas en %s: %s", archivo, error)
+    promedios = []
+    for campo, etiqueta in (
+        ("jpeg_ms", "JPEG"), ("procesamiento_ms", "análisis"), ("guardado_ms", "guardado"), ("mqtt_ms", "MQTT"),
+    ):
+        valores = [fila[campo] for fila in filas if campo in fila and fila["estado"] != "error_camara"]
+        if valores:
+            promedios.append(f"{etiqueta} {mean(valores):.0f} ms")
+    errores = sum(fila["estado"] in ("error_camara", "error_analisis") for fila in filas)
+    repetidos = sum(fila["estado"] == "jpeg_repetido" for fila in filas)
+    logger_auto.info("Tiempos medios | %s | errores: %d | JPEG repetidos: %d", " / ".join(promedios) or "sin tiempos", errores, repetidos)
+    filas.clear()
+
+
+async def capturar_automaticamente(app: FastAPI, url: httpx.URL, intervalo: float, detener: asyncio.Event) -> None:
+    # Se analiza y, si corresponde, se registra el mismo JPEG recibido de /capture.
+    # Se pide un fotograma a la vez para evitar que se acumulen cuadros atrasados.
+    paso = PasoAutomatico()
+    sesion = uuid4().hex[:10]
+    ultimo_timestamp = None
+    fotogramas = 0
+    ultimo_resumen = 0
+    proximo_resumen = perf_counter() + 15
+    error_anterior = None
+    medir = os.getenv("PLACAS_AUTO_METRICAS") == "1"
+    archivo_metricas = EVIDENCIAS_DIR / f"metricas-auto-{sesion}.csv"
+    filas = []
+    intento = 0
+    inicio_anterior = None
+    logger_auto.info("Captura automática en %s (intervalo objetivo %.2f s).", url, intervalo)
+    if medir:
+        logger_auto.info("CSV de diagnóstico: %s", archivo_metricas)
+    async with httpx.AsyncClient(timeout=3.0, trust_env=False) as cliente:
+        while not detener.is_set():
+            inicio = perf_counter()
+            espera_objetivo = intervalo
+            metricas = None
+            if medir:
+                intento += 1
+                metricas = {
+                    "hora_inicio": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                    "intento": intento,
+                    "intervalo_intentos_ms": round((inicio - inicio_anterior) * 1000, 1) if inicio_anterior is not None else None,
+                    "estado": "error_camara",
+                }
+                inicio_anterior = inicio
+            try:
+                contenido, timestamp = await pedir_fotograma(cliente, url)
+                if metricas is not None:
+                    metricas.update(
+                        jpeg_ms=round((perf_counter() - inicio) * 1000, 1),
+                        jpeg_bytes=len(contenido), estado="jpeg_repetido",
+                    )
+                if timestamp is None or timestamp != ultimo_timestamp:
+                    captura_id = f"auto-{sesion}-{fotogramas + 1}"
+                    if metricas is not None:
+                        metricas["estado"] = "error_analisis"
+                    decision, diagnostico = await analizar_captura(app, captura_id, contenido, automatica=True)
+                    resolucion = diagnostico.resolucion
+                    if fotogramas == 0 or error_anterior is not None:
+                        logger_auto.info("Recibiendo JPEG de la cámara a %dx%d.", resolucion["ancho"], resolucion["alto"])
+                    if metricas is not None:
+                        metricas.update(
+                            captura_id=captura_id, estado="analizado", **resolucion, decision=decision["decision"],
+                            procesamiento_ms=decision["procesamiento_ms"], cajas=len(diagnostico.detecciones[-1]["cajas"]),
+                            detalle=decision["motivo"],
+                        )
+                    fotogramas += 1
+                    ultimo_timestamp = timestamp
+                    evidencia = paso.observar(decision, diagnostico)
+                    if evidencia is not None:
+                        await registrar_automatica(*evidencia, metricas=metricas)
+                error_anterior = None
+            except (httpx.HTTPError, HTTPException, cv2.error) as error:
+                mensaje = (str(error) or type(error).__name__).splitlines()[0]
+                if metricas is not None:
+                    metricas.setdefault("jpeg_ms", round((perf_counter() - inicio) * 1000, 1))
+                    metricas["detalle"] = mensaje
+                if mensaje != error_anterior:
+                    logger_auto.warning("Captura automática: %s. Se volverá a intentar.", mensaje)
+                error_anterior = mensaje
+                espera_objetivo = max(1.0, intervalo)
+
+            ahora = perf_counter()
+            if metricas is not None:
+                metricas["ciclo_ms"] = round((ahora - inicio) * 1000, 1)
+                filas.append(metricas)
+            if ahora >= proximo_resumen:
+                logger_auto.info("Captura automática: %d fotogramas analizados desde el último informe.", fotogramas - ultimo_resumen)
+                ultimo_resumen = fotogramas
+                proximo_resumen = ahora + 15
+                if filas:
+                    await informar_metricas_auto(archivo_metricas, filas)
+            espera = espera_objetivo - (perf_counter() - inicio)
+            if espera > 0:
+                try:
+                    await asyncio.wait_for(detener.wait(), timeout=espera)
+                except TimeoutError:
+                    pass
+
+    evidencia = paso.tomar_inconclusa()
+    if evidencia is not None:
+        cierre = {"estado": "cierre", "hora_inicio": datetime.now().astimezone().isoformat(timespec="milliseconds")} if medir else None
+        await registrar_automatica(*evidencia, metricas=cierre)
+        if cierre is not None:
+            filas.append(cierre)
+    if filas:
+        await informar_metricas_auto(archivo_metricas, filas)

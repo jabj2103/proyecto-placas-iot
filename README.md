@@ -20,7 +20,7 @@ flowchart TD
     N --> P
 ```
 
-En ambos modos, la cámara envía el JPEG a `POST /capturas`. Se intenta obtener un recorte de una sola placa con YOLO y OpenCV. Si YOLO no detecta ninguna, se devuelve `NO CONCLUYENTE`.
+En la captura manual con cualquiera de los dos OCR, la cámara envía el JPEG a `POST /capturas`. Se intenta obtener un recorte de una sola placa con YOLO y OpenCV. Si YOLO no detecta ninguna, se devuelve `NO CONCLUYENTE`. En el modo automático, el portátil solicita las fotos a la cámara y usa el mismo procesamiento.
 
 ### FastPlateOCR · recorte en color
 
@@ -140,3 +140,30 @@ Para repetir la prueba se reenvían los JPEG originales a `POST /capturas` con e
 Para usar Tesseract, instala el ejecutable con el idioma `eng`, establece `PLACAS_OCR_MOTOR=tesseract` y reinicia Uvicorn. Si el ejecutable queda fuera del `PATH`, configura `TESSERACT_EXE` con su ruta. La confirmación lateral requiere además `easyocr==1.7.2`, sus pesos de inglés en caché y `PLACAS_OCR_LATERAL=1`. La consola de la API indica el modo activo en las respuestas.
 
 Para iniciar la captura guiada, usa `& $python .\outputs\Captura_guiada_placas.py` en PowerShell o `python outputs/Captura_guiada_placas.py` desde el entorno activado en Linux. Crea `resultados/locales/`, copia allí la planilla vacía, selecciónala en la ventana e indica la IP de CameraWebServer. Si elegiste una ruta de evidencias distinta de `resultados/locales/evidencias`, configura el mismo `EVIDENCIAS_DIR` en la terminal que abre la herramienta.
+
+## Probar la captura automática
+
+1. En CameraWebServer, encuadra con el stream a baja resolución, selecciona **SXGA (1280 × 1024)** y pulsa **Stop Stream**. Conecta cámara y portátil a la misma red. La captura automática usa el `/capture` de CameraWebServer, así que puedes usar el sketch que ya está cargado.
+2. Copia las variables del arranque con FastPlateOCR de arriba y añade las siguientes. Cambia la IP por la que abre CameraWebServer. Si la API ya está abierta, detenla con **Ctrl+C**. Ejecuta el comando de Uvicorn después de configurar todas las variables.
+
+   **Windows**
+
+   ```powershell
+   $env:PLACAS_CAMARA_URL = 'http://192.168.1.65'
+   $env:EVIDENCIAS_DIR = Join-Path $PWD 'resultados/locales/evidencias_automaticas'
+   ```
+
+   **Linux**
+
+   ```bash
+   export PLACAS_CAMARA_URL='http://192.168.1.65'
+   export EVIDENCIAS_DIR="$PWD/resultados/locales/evidencias_automaticas"
+   ```
+
+3. Cuando la consola muestre `Recibiendo JPEG de la cámara`, presenta una placa de ensayo. Comprueba que en Node-RED aparece un evento `auto-…` con su foto y recorte. Sostén la placa unos segundos para comprobar que queda un evento y luego retírala unos segundos antes de volver a mostrarla.
+
+Se solicita una foto a la vez, con un intervalo objetivo de **0,5 s** entre solicitudes. La frecuencia real depende del tiempo de descarga y procesamiento. Se puede ajustar con `PLACAS_AUTO_INTERVALO_S`. Se descartan de RAM las fotos vacías. Una lectura válida registra el mismo JPEG que se analizó. Se omiten las lecturas repetidas de una matrícula hasta que pasen tres fotos consecutivas sin detección; se puede registrar otra matrícula durante ese mismo paso. Si hay detección pero ninguna lectura válida, se guarda como máximo una foto inconclusa por paso para revisar el fallo.
+
+Para medir el rendimiento de la captura automática, añade `$env:PLACAS_AUTO_METRICAS = '1'` en PowerShell o `export PLACAS_AUTO_METRICAS=1` en Bash antes de iniciar Uvicorn. La consola muestra los tiempos medios de descarga del JPEG, análisis, guardado y publicación MQTT. En `EVIDENCIAS_DIR` se escribe `metricas-auto-<sesión>.csv` aproximadamente cada 15 segundos y al detener Uvicorn con **Ctrl+C**. El CSV incluye los intentos fallidos y los cuadros que no generaron eventos. [Detalle de las mediciones](outputs/Flujo_API_placas.md#medición-en-modo-automático)
+
+Para volver al arranque manual, detén Uvicorn, elimina `PLACAS_CAMARA_URL` con `Remove-Item Env:PLACAS_CAMARA_URL` en PowerShell o `unset PLACAS_CAMARA_URL` en Bash y vuelve a iniciar la API.

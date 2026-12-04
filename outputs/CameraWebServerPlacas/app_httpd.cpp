@@ -226,12 +226,17 @@ static esp_err_t capture_handler(httpd_req_t *req) {
 #endif
 
 #if defined(LED_GPIO_NUM)
-  enable_led(true);
-  vTaskDelay(150 / portTICK_PERIOD_MS);  // The LED needs to be turned on ~150ms before the call to esp_camera_fb_get()
-  fb = esp_camera_fb_get();              // or it won't be visible in the frame. A better way to do this is needed.
-  enable_led(false);
-#else
+  const bool usar_flash = led_duty > 0;
+  if (usar_flash) {
+    enable_led(true);
+    vTaskDelay(pdMS_TO_TICKS(150));  // Deja que el flash ilumine la escena antes de capturar.
+  }
+#endif
   fb = esp_camera_fb_get();
+#if defined(LED_GPIO_NUM)
+  if (usar_flash) {
+    enable_led(false);
+  }
 #endif
 
   if (!fb) {
