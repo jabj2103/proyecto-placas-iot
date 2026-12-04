@@ -1,0 +1,48 @@
+# Plan de mejoras · Inspección del prototipo de placas
+
+Este documento recoge los hallazgos de la inspección del repositorio después del pull del commit `411e57f` (*Implementar captura automática y métricas de campo*, 2026-12-04). Se creó la rama `mejoras/plan-de-trabajo` a partir de `main` para trabajarlos sin mezclar con la línea principal.
+
+## Contexto: qué cambió en el pull
+
+- `outputs/api_placas.py` (+304 líneas): con `PLACAS_CAMARA_URL` definida, el `lifespan` lanza una tarea `asyncio` que solicita `GET /capture` a la ESP32-CAM y analiza el mismo JPEG con el pipeline existente.
+- `PasoAutomatico` (`api_placas.py:123-167`): deduplicación por `X-Timestamp`, supresión de lecturas repetidas, rearmado tras 3 cuadros vacíos y conservación de una inconclusa por paso.
+- Instrumentación: `PLACAS_AUTO_METRICAS=1` genera `metricas-auto-<sesión>.csv` por lotes cada ~15 s y al apagar.
+- `outputs/flows_placas.json`: reintentos de carga de imágenes en el panel.
+- `outputs/CameraWebServerPlacas/app_httpd.cpp`: `/capture` expone `X-Timestamp` del frame.
+- `work/probar_calidad_jpeg.py` y `work/prueba_camara_ab.py`: scripts de barrido de calidad JPEG y comparación `/capture` frente a `/stream`.
+- Documentación actualizada en `README.md` y `outputs/Flujo_API_placas.md`.
+
+Los aciertos del diseño conviene conservarlos: un fotograma en vuelo a la vez, descarte de cuadros vacíos en RAM, backoff ante fallo de cámara y flush de la inconclusa pendiente al apagar (`api_placas.py:1106-1113`).
+
+## Hallazgos priorizados
+
+| ID | Prioridad | Tema | Referencia | Impacto y propuesta |
+| --- | --- | --- | --- | --- |
+| M1 | Alta | El panel no indica el origen automático | `api_placas.py:901-902`, `outputs/flows_placas.json` (nodo *Actualizar últimas 20 capturas*) | La API envía `origen: "automatico"`, pero el nodo function no lo copia al objeto `captura` y el template usa `origen(simulada)`, que muestra "Origen sin indicar" cuando `simulada` es `false`. Propagar el campo y mostrar "Automática" o "Manual". |
+| M2 | Alta | La tarea automática puede terminar sin aviso | `api_placas.py:1079`, `api_placas.py:265` | El bucle solo captura `httpx.HTTPError`, `HTTPException` y `cv2.error`. Cualquier `RuntimeError`, `ValueError` o fallo del threadpool mata la tarea sin watchdog; además `lifespan` la espera al apagar y propagaría la excepción. Capturar `Exception` (re-lanzando `CancelledError`), registrar y continuar. |
+| M3 | Alta | Parámetros nuevos y antiguos hardcodeados | `api_placas.py:38-66`, `60-61`, `1028`, `1038` | `FOTOGRAMAS_VACIOS_PARA_REARMAR`, `ESPERA_EVIDENCIA_INCONCLUSA_S`, timeout HTTP, periodo del resumen, host/puerto/tópico MQTT y umbrales no se pueden ajustar desde fuera mientras otras opciones sí usan variables de entorno. Centralizar la configuración (por ejemplo con `pydantic-settings`) y documentarla en `.env.example`. |
+| M4 | Media | El resumen de métricas no cuenta las entregas fallidas | `api_placas.py:1001-1017`, `outputs/Flujo_API_placas.md:22-34` | `informar_metricas_auto` solo cuenta `error_camara` y `error_analisis`; una fila con `mqtt_ok=False` se guardó en disco pero no llegó al panel y no aparece como error. Incluirlo en el resumen. El CSV crece sin retención (una fila por intento, unas 7.000 por hora a 0,5 s); definir política de rotación o limpieza. |
+| M5 | Media | Conexión MQTT nueva por evento | `api_placas.py:920-928` | `publish.single` abre y cierra una conexión por captura, también en modo automático. Reutilizar un `paho.Client` conectado una vez para reducir `mqtt_ms` y churn de sockets. |
+| M6 | Media | Arranque frágil y sin health check | `api_placas.py:56-58`, `230-231` | `PLACAS_DB` por defecto apunta a `~/Desktop/ProyectoPlacas/placas.db` y el `SELECT` inicial falla si no existe; sin mensaje claro ni verificación de broker/cámara. Añadir preflight, crear el esquema o fallar con instrucción precisa, y exponer `GET /health`. |
+| M7 | Alta | Sin pruebas automatizadas para la lógica nueva | Repo completo (sin `tests/`, `pyproject.toml` ni CI) | `PasoAutomatico` es puro y testeable. Añadir pytest para dedup por timestamp, supresión de matrícula repetida, rearmado tras 3 vacíos y flush de la inconclusa tras 2 s; integración con `TestClient` y cámara simulada; CI y lint (ruff). |
+| M8 | Media | Wi-Fi sin timeout en el firmware | `outputs/CameraWebServerPlacas/CameraWebServerPlacas.ino:118-122` | El `while (WiFi.status() != WL_CONNECTED)` es infinito: credenciales erradas dejan la cámara colgada sin mensaje ni AP de configuración. Añadir timeout, mensaje serial útil y modo AP de rescate. |
+| M9 | Baja | Documentación incompleta | `README.md:53-63`, diagrama Mermaid `README.md:9-21` | La tabla de archivos Python no incluye los scripts de `work/` y el diagrama solo muestra la captura manual. Añadir sección de scripts de campo y rama automática al diagrama. |
+| M10 | Media | Seguridad y reproducibilidad | `mqtt/mosquitto-placas.conf`, `README.md:123-135`, `requirements.txt` | Broker con `allow_anonymous true`, API sin autenticar y arranque documentado en `0.0.0.0`; dependencias con rangos anchos y PyTorch instalado aparte. Valorar token para `/capturas`, credenciales MQTT y archivo de lock o `pyproject.toml`. |
+
+## Verificación ya realizada
+
+- `python3 -m py_compile` sobre todos los `.py`: correcto.
+- Simulación de `PasoAutomatico` extrayendo la clase con `ast`: se confirmaron dedup por timestamp, supresión de lecturas repetidas, rearmado tras tres cuadros vacíos, flush de la inconclusa a los 2 s y flush al rearmar.
+- Conteo de `resultados/comparacion_api_60.csv` (120 filas: 60 `fastplate` y 60 `tesseract`) y `resultados/fastplate_60.csv` (53 `EXACTA`, 7 `INCONCLUSA`), coherente con el README.
+
+## Limitaciones de la verificación
+
+El entorno donde se hizo la inspección tiene Python 3.15.2 y no dispone de `huggingface_hub`, `fast_plate_ocr`, `openpyxl`, los pesos del modelo ni una cámara física. Por eso no se ejecutó la repetición de las 60 capturas ni el flujo automático real; esos resultados siguen siendo los documentados en `README.md` y `resultados/`.
+
+## Secuenciación sugerida
+
+1. **Lote A · consistencia y resiliencia:** M1, M2, M6.
+2. **Lote B · configuración y observabilidad:** M3, M4, M5.
+3. **Lote C · calidad y campo:** M7, M8, M9, M10.
+
+Cada lote puede cerrarse en un commit independiente; no se debe publicar nada automáticamente. Los datos y las conclusiones de este documento se mantienen con fechas y cifras reales del repositorio.
