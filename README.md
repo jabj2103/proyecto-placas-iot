@@ -59,6 +59,9 @@ Se eligió FastPlateOCR para el arranque de ejemplo porque dio **53 lecturas exa
 | [`Repetir_60_FastPlate.py`](outputs/Repetir_60_FastPlate.py) | Vuelve a procesar las 60 fotos con FastPlateOCR y genera un CSV nuevo. Se puede ejecutar sin cámara ni servicios Docker. |
 | [`Captura_guiada_placas.py`](outputs/Captura_guiada_placas.py) | Permite tomar fotos nuevas desde una ventana y guarda la decisión, el tiempo de ida y vuelta y el ID en una copia de la planilla. |
 | [`Importar_resultados_placas.py`](outputs/Importar_resultados_placas.py) | Completa campos vacíos en una copia de una planilla que ya tiene IDs de captura. Cruza cada ID con su diagnóstico y recupera el tiempo total si se proporciona un archivo HAR del navegador. Es opcional. |
+| [`medir_etapas.py`](work/medir_etapas.py) | Reenvía las 60 JPEG a `POST /capturas` y resume mediana, media y p90 de `procesamiento_ms`, `deteccion_ms` y `lectura_ms`. Requiere la API, Mosquitto y los modelos arrancados; escribe en `resultados/locales/`. |
+| [`analizar_metricas.py`](work/analizar_metricas.py) | Resume los CSV de captura automática, agrupa fotogramas en pasos y muestra cuántos cuadros se capturaron por vehículo. |
+| [`PROTOCOLO_PRUEBA_OPALINA.md`](work/PROTOCOLO_PRUEBA_OPALINA.md) | Protocolo para probar con placas impresas en papel mate: configuración, arranque, bloques estático y en movimiento. |
 
 El recorrido de una foto se describe en [Flujo de la API](outputs/Flujo_API_placas.md). Los controles de cámara están en [`CameraWebServerPlacas/`](outputs/CameraWebServerPlacas/). El broker y Node-RED se configuran en [`compose.yaml`](compose.yaml) y el panel se importa con [`flows_placas.json`](outputs/flows_placas.json). Se incluyó una [planilla vacía](outputs/Protocolo_pruebas_placas_luz_fija.xlsx) para nuevas pruebas.
 

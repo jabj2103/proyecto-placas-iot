@@ -28,16 +28,19 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from huggingface_hub import hf_hub_download
-from paho.mqtt import MQTTException, publish
+from paho.mqtt import MQTTException
 from PIL import Image, UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
 from ultralytics import YOLO
+
+from mqtt_placas import PublicadorMQTT
 
 
 # Mosquitto se alcanza desde la API por el puerto publicado en el computador.
 MQTT_HOST = "127.0.0.1"
 MQTT_PORT = 18884
 TOPIC_DECISIONES = "iot/final/placas/decisiones"
+publicador_mqtt = PublicadorMQTT(MQTT_HOST, MQTT_PORT, TOPIC_DECISIONES)
 MAX_JPEG_BYTES = 5 * 1024 * 1024
 MAX_JPEG_PIXELES = 12_000_000
 # Cada etapa tiene su propio umbral. La confianza de YOLO corresponde a la caja
@@ -59,9 +62,11 @@ PLACAS_DB = Path(os.getenv(
 EVIDENCIAS_DIR = Path(os.getenv("EVIDENCIAS_DIR", str(PLACAS_DB.parent / "evidencias_api"))).expanduser().resolve()
 FOTOGRAMAS_VACIOS_PARA_REARMAR = 3
 ESPERA_EVIDENCIA_INCONCLUSA_S = 2.0
+CAMARA_TIMEOUT_S = float(os.getenv("PLACAS_CAMARA_TIMEOUT_S", "3.0"))
 COLUMNAS_METRICAS_AUTO = (
     "hora_inicio", "intento", "intervalo_intentos_ms", "estado", "captura_id", "jpeg_ms", "jpeg_bytes",
-    "ancho", "alto", "procesamiento_ms", "cajas", "decision", "detalle", "evento_id", "guardado_ms",
+    "ancho", "alto", "procesamiento_ms", "deteccion_ms", "lectura_ms", "cajas", "decision", "detalle",
+    "evento_id", "guardado_ms",
     "evidencia_completa", "mqtt_ms", "mqtt_ok", "ciclo_ms",
 )
 
@@ -247,7 +252,10 @@ async def lifespan(app: FastAPI):
         logger.info("Verificación lateral con Tesseract y EasyOCR habilitada.")
     camara = os.getenv("PLACAS_CAMARA_URL", "").strip()
     if not camara:
-        yield
+        try:
+            yield
+        finally:
+            publicador_mqtt.cerrar()
         return
 
     url = httpx.URL(camara)
@@ -256,6 +264,8 @@ async def lifespan(app: FastAPI):
     intervalo = float(os.getenv("PLACAS_AUTO_INTERVALO_S", "0.5"))
     if not isfinite(intervalo) or intervalo <= 0:
         raise RuntimeError("PLACAS_AUTO_INTERVALO_S debe ser un número de segundos mayor que cero.")
+    if not isfinite(CAMARA_TIMEOUT_S) or CAMARA_TIMEOUT_S <= 0:
+        raise RuntimeError("PLACAS_CAMARA_TIMEOUT_S debe ser un número de segundos mayor que cero.")
     detener = asyncio.Event()
     tarea = asyncio.create_task(capturar_automaticamente(app, url.copy_with(path="/capture"), intervalo, detener))
     try:
@@ -263,6 +273,7 @@ async def lifespan(app: FastAPI):
     finally:
         detener.set()
         await tarea
+        publicador_mqtt.cerrar()
 
 
 app = FastAPI(title="Reconocimiento de placas", lifespan=lifespan)
@@ -719,6 +730,7 @@ def procesar_captura(
     diagnostico.resolucion = {"ancho": ancho, "alto": alto}
 
     # La segunda escala de YOLO se usa cuando la primera no devuelve cajas.
+    inicio_deteccion = perf_counter()
     with bloqueo_detector:
         for tamano in (640, 320):
             prediccion = detector.predict(
@@ -734,9 +746,13 @@ def procesar_captura(
             })
             if len(cajas):
                 break
+    deteccion_ms = round((perf_counter() - inicio_deteccion) * 1000, 1)
 
     detecciones = diagnostico.detecciones[-1]["cajas"]
+    inicio_lectura = perf_counter()
     resultado = leer_captura_base(imagen, tesseract, detecciones, diagnostico, fastplate=fastplate)
+    resultado["deteccion_ms"] = deteccion_ms
+    resultado["lectura_ms"] = round((perf_counter() - inicio_lectura) * 1000, 1)
     if fastplate is not None or lector_lateral is None or resultado["decision"] != "NO CONCLUYENTE" or not detecciones:
         return resultado
     if resultado["motivo"] == "Tesseract produjo lecturas de matrícula distintas.":
@@ -917,16 +933,8 @@ async def registrar_captura(
         )
     inicio = perf_counter()
     try:
-        await run_in_threadpool(
-            publish.single,
-            TOPIC_DECISIONES,
-            payload=json.dumps(decision),
-            qos=1,
-            retain=False,
-            hostname=MQTT_HOST,
-            port=MQTT_PORT,
-        )
-    except (OSError, MQTTException) as error:
+        await run_in_threadpool(publicador_mqtt.publicar, json.dumps(decision))
+    except (OSError, MQTTException, RuntimeError) as error:
         if metricas is not None:
             metricas["mqtt_ok"] = False
         logger.warning("Error al publicar %s: %s", captura_id, error)
@@ -1006,9 +1014,10 @@ async def informar_metricas_auto(archivo: Path, filas: list[dict]) -> None:
         logger_auto.warning("No se pudieron escribir las métricas en %s: %s", archivo, error)
     promedios = []
     for campo, etiqueta in (
-        ("jpeg_ms", "JPEG"), ("procesamiento_ms", "análisis"), ("guardado_ms", "guardado"), ("mqtt_ms", "MQTT"),
+        ("jpeg_ms", "JPEG"), ("deteccion_ms", "YOLO"), ("lectura_ms", "OCR/BD"),
+        ("procesamiento_ms", "análisis"), ("guardado_ms", "guardado"), ("mqtt_ms", "MQTT"),
     ):
-        valores = [fila[campo] for fila in filas if campo in fila and fila["estado"] != "error_camara"]
+        valores = [fila[campo] for fila in filas if fila.get(campo) is not None and fila["estado"] != "error_camara"]
         if valores:
             promedios.append(f"{etiqueta} {mean(valores):.0f} ms")
     errores = sum(fila["estado"] in ("error_camara", "error_analisis") for fila in filas)
@@ -1035,7 +1044,7 @@ async def capturar_automaticamente(app: FastAPI, url: httpx.URL, intervalo: floa
     logger_auto.info("Captura automática en %s (intervalo objetivo %.2f s).", url, intervalo)
     if medir:
         logger_auto.info("CSV de diagnóstico: %s", archivo_metricas)
-    async with httpx.AsyncClient(timeout=3.0, trust_env=False) as cliente:
+    async with httpx.AsyncClient(timeout=CAMARA_TIMEOUT_S, trust_env=False) as cliente:
         while not detener.is_set():
             inicio = perf_counter()
             espera_objetivo = intervalo
@@ -1067,8 +1076,9 @@ async def capturar_automaticamente(app: FastAPI, url: httpx.URL, intervalo: floa
                     if metricas is not None:
                         metricas.update(
                             captura_id=captura_id, estado="analizado", **resolucion, decision=decision["decision"],
-                            procesamiento_ms=decision["procesamiento_ms"], cajas=len(diagnostico.detecciones[-1]["cajas"]),
-                            detalle=decision["motivo"],
+                            procesamiento_ms=decision["procesamiento_ms"],
+                            deteccion_ms=decision.get("deteccion_ms"), lectura_ms=decision.get("lectura_ms"),
+                            cajas=len(diagnostico.detecciones[-1]["cajas"]), detalle=decision["motivo"],
                         )
                     fotogramas += 1
                     ultimo_timestamp = timestamp

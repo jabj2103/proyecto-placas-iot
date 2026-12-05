@@ -46,3 +46,11 @@ El entorno donde se hizo la inspección tiene Python 3.15.2 y no dispone de `hug
 3. **Lote C · calidad y campo:** M7, M8, M9, M10.
 
 Cada lote puede cerrarse en un commit independiente; no se debe publicar nada automáticamente. Los datos y las conclusiones de este documento se mantienen con fechas y cifras reales del repositorio.
+
+## Avances en `mejoras/plan-de-trabajo` (2026-12-04)
+
+- **M5 atacado:** `outputs/mqtt_placas.py` mantiene una sola conexión MQTT y espera la confirmación QoS 1; `api_placas.py` la reutiliza y la cierra al apagar. Ya no se abre un socket por captura.
+- **Instrumentación nueva:** el CSV automático incorpora `deteccion_ms` (YOLO, incluida la segunda escala) y `lectura_ms` (recorte, OCR y SQLite), y la consola informa sus promedios. `work/medir_etapas.py` replaya las 60 capturas para obtener las mismas etapas sin cámara.
+- **Medición con cámara real (2026-12-04):** ESP32-CAM AI Thinker en `192.168.1.24`, SXGA, placa sintética `TME584` mostrada en pantalla. CSV `resultados/locales/evidencias_opalina/metricas-auto-ac72a2c557.csv` (1.243 filas). Con la placa quieta se obtuvieron 11 lecturas `REGISTRADA`: detección mediana **102 ms**, OCR **20 ms**, guardado de evidencia **9 ms**, MQTT **0,7 ms**, pero `jpeg_ms` mediana **4.809 ms** con pico de **17.902 ms**. Con la placa en movimiento (visible ~1,3 s por paso) solo **1 de 46 fotogramas** llegó a detectarla, y quedó inconclusa porque ese JPEG tardó **5.005 ms**. Con poca luz una captura tardó **17,7 s**.
+- **Conclusión:** el cuello está en la adquisición del JPEG (cámara/enlace/exposición), no en YOLO, el OCR, el guardado ni MQTT. Mover la publicación antes del guardado no aporta: juntos suman ~10 ms. Descartados como causa principal: resolución (incluso QVGA es lenta), stream abierto, y el Wi-Fi del portátil (-41 dBm); el ping a la cámara pierde el 86 % de paquetes. Se añadió `PLACAS_CAMARA_TIMEOUT_S` porque el timeout fijo de 3 s descartaba fotogramas lentos.
+- **Siguiente paso:** atacar `jpeg_ms` antes que el pipeline: iluminación fija en el punto de captura, exposición manual corta, resolver el enlace Wi-Fi de la ESP32-CAM y evaluar un trigger por sensor o una cámara más rápida. Revisar `work/analizar_metricas.py` sobre este CSV. Estas cifras son de laboratorio en casa, no de la puerta de la universidad.
