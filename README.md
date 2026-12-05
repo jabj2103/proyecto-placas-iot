@@ -48,6 +48,17 @@ Se tomaron 60 fotos en casa con la ESP32-CAM en SXGA (1280 × 1024). Las matríc
 
 Se eligió FastPlateOCR para el arranque de ejemplo porque dio **53 lecturas exactas de 60 (88,3 %)** con el recorte YOLO en color. En los siete casos inconclusos se detectaron varias cajas candidatas y la API se abstuvo porque no pudo asociarlas a una sola placa. Al comparar los mismos JPEG, la mediana de procesamiento dentro de la API fue de **139,2 ms** con FastPlateOCR y **1.813,6 ms** con Tesseract y confirmación de EasyOCR. En una repetición aparte de FastPlateOCR se obtuvo una mediana de **109,2 ms**. Queda pendiente validar el desempeño con vehículos en el parqueadero.
 
+### Mejora del orden de escalas de YOLO
+
+Con [`comparar_escalas.py`](work/comparar_escalas.py) se repitieron las mismas 60 JPEG con ambos órdenes de entrada del detector, en una sola sesión y por eso directamente comparables:
+
+| Orden de escalas | Exactas | Inconclusas | Detección mediana | Pipeline mediano |
+| --- | ---: | ---: | ---: | ---: |
+| `640,320` (anterior) | 57/60 | 3 | 508,7 ms | 539,5 ms |
+| `320,640` (actual) | **60/60** | **0** | **450,2 ms** | **483,7 ms** |
+
+La detección bajó **58,5 ms (11,5 %)** y el pipeline completo **55,8 ms (10,3 %)**, sin lecturas incorrectas. En ocho casos el tamaño 320 no detectó la placa y se usó 640 como respaldo. El orden se controla con `PLACAS_YOLO_ORDEN`, cuyo valor por defecto es ahora `320,640`. Estas cifras no reemplazan los 139,2 ms del ensayo original: se midieron en otra sesión y con otra carga de CPU.
+
 [`comparacion_api_60.csv`](resultados/comparacion_api_60.csv) es el **CSV principal** para comparar los dos motores por caso. El índice de [`resultados/`](resultados/) indica cuándo consultar el segundo CSV y dónde están el Excel diligenciado, los registros y las fotos.
 
 ## Qué hace cada archivo Python
@@ -62,6 +73,8 @@ Se eligió FastPlateOCR para el arranque de ejemplo porque dio **53 lecturas exa
 | [`medir_etapas.py`](work/medir_etapas.py) | Reenvía las 60 JPEG a `POST /capturas` y resume mediana, media y p90 de `procesamiento_ms`, `deteccion_ms` y `lectura_ms`. Requiere la API, Mosquitto y los modelos arrancados; escribe en `resultados/locales/`. |
 | [`analizar_metricas.py`](work/analizar_metricas.py) | Resume los CSV de captura automática, agrupa fotogramas en pasos y muestra cuántos cuadros se capturaron por vehículo. |
 | [`PROTOCOLO_PRUEBA_OPALINA.md`](work/PROTOCOLO_PRUEBA_OPALINA.md) | Protocolo para probar con placas impresas en papel mate: configuración, arranque, bloques estático y en movimiento. |
+| [`comparar_escalas.py`](work/comparar_escalas.py) | A/B de los órdenes `640,320` y `320,640` de YOLO sobre las 60 capturas: exactitud y tiempo de detección. |
+| [`ajustar_camara.py`](work/ajustar_camara.py) | Fija resolución, calidad, exposición y AGC de la ESP32-CAM por HTTP y cronometra `/capture` directo. |
 
 El recorrido de una foto se describe en [Flujo de la API](outputs/Flujo_API_placas.md). Los controles de cámara están en [`CameraWebServerPlacas/`](outputs/CameraWebServerPlacas/). El broker y Node-RED se configuran en [`compose.yaml`](compose.yaml) y el panel se importa con [`flows_placas.json`](outputs/flows_placas.json). Se incluyó una [planilla vacía](outputs/Protocolo_pruebas_placas_luz_fija.xlsx) para nuevas pruebas.
 

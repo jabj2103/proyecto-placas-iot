@@ -63,6 +63,19 @@ EVIDENCIAS_DIR = Path(os.getenv("EVIDENCIAS_DIR", str(PLACAS_DB.parent / "eviden
 FOTOGRAMAS_VACIOS_PARA_REARMAR = 3
 ESPERA_EVIDENCIA_INCONCLUSA_S = 2.0
 CAMARA_TIMEOUT_S = float(os.getenv("PLACAS_CAMARA_TIMEOUT_S", "3.0"))
+
+
+def escalas_yolo_desde_entorno() -> tuple[int, ...]:
+    valor = os.getenv("PLACAS_YOLO_ORDEN", "320,640")
+    try:
+        escalas = tuple(int(parte.strip()) for parte in valor.split(","))
+    except ValueError as error:
+        raise RuntimeError(
+            "PLACAS_YOLO_ORDEN debe ser una lista de tamaños separados por coma, por ejemplo 320,640."
+        ) from error
+    if not escalas or any(tamano <= 0 for tamano in escalas):
+        raise RuntimeError("PLACAS_YOLO_ORDEN debe contener tamaños positivos.")
+    return escalas
 COLUMNAS_METRICAS_AUTO = (
     "hora_inicio", "intento", "intervalo_intentos_ms", "estado", "captura_id", "jpeg_ms", "jpeg_bytes",
     "ancho", "alto", "procesamiento_ms", "deteccion_ms", "lectura_ms", "cajas", "decision", "detalle",
@@ -229,6 +242,7 @@ async def lifespan(app: FastAPI):
     motor = os.getenv("PLACAS_OCR_MOTOR", "tesseract").strip().lower()
     if motor not in {"tesseract", "fastplate"}:
         raise RuntimeError("PLACAS_OCR_MOTOR debe ser tesseract o fastplate.")
+    app.state.escalas_yolo = escalas_yolo_desde_entorno()
     app.state.tesseract = preparar_tesseract() if motor == "tesseract" else None
     app.state.fastplate = preparar_fastplate() if motor == "fastplate" else None
 
@@ -718,7 +732,7 @@ def leer_lateral_rectificada(imagen, rectificada, esquinas, tesseract, lector, d
 
 def procesar_captura(
     detector: YOLO, tesseract: str, contenido: bytearray, diagnostico: DiagnosticoCaptura, lector_lateral=None,
-    *, fastplate=None,
+    *, fastplate=None, escalas: tuple[int, ...] = (320, 640),
 ) -> dict:
     # Coordina la detección, la lectura base y el reintento lateral opcional.
     validar_jpeg(contenido)
@@ -729,10 +743,10 @@ def procesar_captura(
     alto, ancho = imagen.shape[:2]
     diagnostico.resolucion = {"ancho": ancho, "alto": alto}
 
-    # La segunda escala de YOLO se usa cuando la primera no devuelve cajas.
+    # Se prueba la primera escala de YOLO y solo se usa la siguiente si no hay cajas.
     inicio_deteccion = perf_counter()
     with bloqueo_detector:
-        for tamano in (640, 320):
+        for tamano in escalas:
             prediccion = detector.predict(
                 source=imagen, imgsz=tamano, conf=UMBRAL_DETECTOR, device="cpu", verbose=False,
             )[0]
@@ -898,6 +912,7 @@ async def analizar_captura(
         resultado = await run_in_threadpool(
             procesar_captura, app.state.detector, app.state.tesseract, contenido, diagnostico,
             app.state.lector_lateral, fastplate=fastplate,
+            escalas=getattr(app.state, "escalas_yolo", (320, 640)),
         )
     except Exception as error:
         if not automatica and diagnostico.original is not None:
