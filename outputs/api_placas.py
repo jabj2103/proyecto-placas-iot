@@ -205,6 +205,22 @@ def abrir_bd():
     return sqlite3.connect(f"{PLACAS_DB.as_uri()}?mode=ro", uri=True)
 
 
+def verificar_base() -> None:
+    # Comprueba la base antes de cargar modelos para fallar con un mensaje claro.
+    if not PLACAS_DB.is_file():
+        raise RuntimeError(
+            f"No se encontró la base de placas en {PLACAS_DB}. Configura PLACAS_DB con la ruta a placas.db."
+        )
+    try:
+        with closing(abrir_bd()) as bd:
+            columnas = {fila[1] for fila in bd.execute("PRAGMA table_info(placas)")}
+            if "placa" not in columnas:
+                raise RuntimeError(f"La base {PLACAS_DB} no tiene la tabla placas con la columna placa.")
+            bd.execute("SELECT placa FROM placas LIMIT 1").fetchone()
+    except sqlite3.Error as error:
+        raise RuntimeError(f"No se pudo leer la base de placas {PLACAS_DB}: {error}") from error
+
+
 def preparar_tesseract() -> str:
     ruta_windows = Path(os.getenv("ProgramFiles", r"C:\Program Files")) / "Tesseract-OCR" / "tesseract.exe"
     tesseract = os.getenv("TESSERACT_EXE") or shutil.which("tesseract")
@@ -246,8 +262,7 @@ async def lifespan(app: FastAPI):
     app.state.tesseract = preparar_tesseract() if motor == "tesseract" else None
     app.state.fastplate = preparar_fastplate() if motor == "fastplate" else None
 
-    with closing(abrir_bd()) as bd:
-        bd.execute("SELECT placa FROM placas LIMIT 1").fetchone()
+    verificar_base()
     pesos = hf_hub_download(
         repo_id="Koushim/yolov8-license-plate-detection",
         filename="best.pt",
@@ -264,6 +279,13 @@ async def lifespan(app: FastAPI):
         except (ImportError, OSError, RuntimeError) as error:
             raise RuntimeError("PLACAS_OCR_LATERAL requiere EasyOCR y sus pesos en inglés instalados.") from error
         logger.info("Verificación lateral con Tesseract y EasyOCR habilitada.")
+    app.state.estado_auto = {
+        "configurada": False,
+        "activo": False,
+        "ultimo_fotograma": None,
+        "ultimo_error": None,
+        "fotogramas": 0,
+    }
     camara = os.getenv("PLACAS_CAMARA_URL", "").strip()
     if not camara:
         try:
@@ -280,17 +302,37 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("PLACAS_AUTO_INTERVALO_S debe ser un número de segundos mayor que cero.")
     if not isfinite(CAMARA_TIMEOUT_S) or CAMARA_TIMEOUT_S <= 0:
         raise RuntimeError("PLACAS_CAMARA_TIMEOUT_S debe ser un número de segundos mayor que cero.")
+    app.state.estado_auto.update(configurada=True, activo=True)
     detener = asyncio.Event()
     tarea = asyncio.create_task(capturar_automaticamente(app, url.copy_with(path="/capture"), intervalo, detener))
     try:
         yield
     finally:
         detener.set()
-        await tarea
-        publicador_mqtt.cerrar()
+        try:
+            await tarea
+        except Exception as error:
+            logger_auto.error("Error al cerrar la captura automática: %s", error)
+        finally:
+            publicador_mqtt.cerrar()
 
 
 app = FastAPI(title="Reconocimiento de placas", lifespan=lifespan)
+
+
+@app.get("/health")
+def ver_salud(request: Request) -> dict:
+    # Chequeo ligero: no carga modelos ni abre conexiones nuevas.
+    detector = getattr(request.app.state, "detector", None)
+    motor = "fastplate" if getattr(request.app.state, "fastplate", None) is not None else "tesseract"
+    return {
+        "estado": "ok" if detector is not None else "degradado",
+        "base": "ok",
+        "modelo": "ok" if detector is not None else "no cargado",
+        "ocr": motor,
+        "mqtt": "conectado" if publicador_mqtt.esta_conectado() else "sin conexion",
+        "camara_automatica": getattr(request.app.state, "estado_auto", {}),
+    }
 
 
 @app.get("/evidencias/{carpeta}/{vista}", response_class=FileResponse)
@@ -927,10 +969,9 @@ async def analizar_captura(
         **resultado,
         "ocr": motor,
         "simulada": False,
+        "origen": "automatico" if automatica else "manual",
         "procesamiento_ms": round((perf_counter() - inicio) * 1000, 1),
     }
-    if automatica:
-        decision["origen"] = "automatico"
     return decision, diagnostico
 
 
@@ -1035,7 +1076,10 @@ async def informar_metricas_auto(archivo: Path, filas: list[dict]) -> None:
         valores = [fila[campo] for fila in filas if fila.get(campo) is not None and fila["estado"] != "error_camara"]
         if valores:
             promedios.append(f"{etiqueta} {mean(valores):.0f} ms")
-    errores = sum(fila["estado"] in ("error_camara", "error_analisis") for fila in filas)
+    errores = sum(
+        fila["estado"] in ("error_camara", "error_analisis", "error_registro") or fila.get("mqtt_ok") is False
+        for fila in filas
+    )
     repetidos = sum(fila["estado"] == "jpeg_repetido" for fila in filas)
     logger_auto.info("Tiempos medios | %s | errores: %d | JPEG repetidos: %d", " / ".join(promedios) or "sin tiempos", errores, repetidos)
     filas.clear()
@@ -1073,6 +1117,7 @@ async def capturar_automaticamente(app: FastAPI, url: httpx.URL, intervalo: floa
                     "estado": "error_camara",
                 }
                 inicio_anterior = inicio
+            fase = "camara"
             try:
                 contenido, timestamp = await pedir_fotograma(cliente, url)
                 if metricas is not None:
@@ -1081,6 +1126,7 @@ async def capturar_automaticamente(app: FastAPI, url: httpx.URL, intervalo: floa
                         jpeg_bytes=len(contenido), estado="jpeg_repetido",
                     )
                 if timestamp is None or timestamp != ultimo_timestamp:
+                    fase = "analisis"
                     captura_id = f"auto-{sesion}-{fotogramas + 1}"
                     if metricas is not None:
                         metricas["estado"] = "error_analisis"
@@ -1097,17 +1143,28 @@ async def capturar_automaticamente(app: FastAPI, url: httpx.URL, intervalo: floa
                         )
                     fotogramas += 1
                     ultimo_timestamp = timestamp
+                    app.state.estado_auto.update(
+                        ultimo_fotograma=datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                        ultimo_error=None,
+                        fotogramas=fotogramas,
+                    )
                     evidencia = paso.observar(decision, diagnostico)
                     if evidencia is not None:
+                        fase = "registro"
                         await registrar_automatica(*evidencia, metricas=metricas)
                 error_anterior = None
-            except (httpx.HTTPError, HTTPException, cv2.error) as error:
+            except Exception as error:
+                # Un fallo inesperado de OCR, ONNX o E/S no debe detener el bucle.
                 mensaje = (str(error) or type(error).__name__).splitlines()[0]
                 if metricas is not None:
                     metricas.setdefault("jpeg_ms", round((perf_counter() - inicio) * 1000, 1))
+                    metricas["estado"] = f"error_{fase}"
                     metricas["detalle"] = mensaje
                 if mensaje != error_anterior:
-                    logger_auto.warning("Captura automática: %s. Se volverá a intentar.", mensaje)
+                    logger_auto.warning(
+                        "Captura automática (%s): %s. Se volverá a intentar.", type(error).__name__, mensaje,
+                    )
+                app.state.estado_auto["ultimo_error"] = mensaje
                 error_anterior = mensaje
                 espera_objetivo = max(1.0, intervalo)
 
@@ -1136,3 +1193,4 @@ async def capturar_automaticamente(app: FastAPI, url: httpx.URL, intervalo: floa
             filas.append(cierre)
     if filas:
         await informar_metricas_auto(archivo_metricas, filas)
+    app.state.estado_auto["activo"] = False

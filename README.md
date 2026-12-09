@@ -176,10 +176,22 @@ Para iniciar la captura guiada, usa `& $python .\outputs\Captura_guiada_placas.p
    export EVIDENCIAS_DIR="$PWD/resultados/locales/evidencias_automaticas"
    ```
 
-3. Cuando la consola muestre `Recibiendo JPEG de la cámara`, presenta una placa de ensayo. Comprueba que en Node-RED aparece un evento `auto-…` con su foto y recorte. Sostén la placa unos segundos para comprobar que queda un evento y luego retírala unos segundos antes de volver a mostrarla.
+3. Cuando la consola muestre `Recibiendo JPEG de la cámara`, presenta una placa de ensayo. Comprueba que en Node-RED aparece un evento `auto-…` etiquetado como **Automática**, con su foto y recorte. Las capturas manuales se etiquetan como **Manual**. Sostén la placa unos segundos para comprobar que queda un evento y luego retírala unos segundos antes de volver a mostrarla.
 
 Se solicita una foto a la vez, con un intervalo objetivo de **0,5 s** entre solicitudes. La frecuencia real depende del tiempo de descarga y procesamiento. Se puede ajustar con `PLACAS_AUTO_INTERVALO_S`. Se descartan de RAM las fotos vacías. Una lectura válida registra el mismo JPEG que se analizó. Se omiten las lecturas repetidas de una matrícula hasta que pasen tres fotos consecutivas sin detección; se puede registrar otra matrícula durante ese mismo paso. Si hay detección pero ninguna lectura válida, se guarda como máximo una foto inconclusa por paso para revisar el fallo.
 
 Para medir el rendimiento de la captura automática, añade `$env:PLACAS_AUTO_METRICAS = '1'` en PowerShell o `export PLACAS_AUTO_METRICAS=1` en Bash antes de iniciar Uvicorn. La consola muestra los tiempos medios de descarga del JPEG, análisis, guardado y publicación MQTT. En `EVIDENCIAS_DIR` se escribe `metricas-auto-<sesión>.csv` aproximadamente cada 15 segundos y al detener Uvicorn con **Ctrl+C**. El CSV incluye los intentos fallidos y los cuadros que no generaron eventos. [Detalle de las mediciones](outputs/Flujo_API_placas.md#medición-en-modo-automático)
 
 Para volver al arranque manual, detén Uvicorn, elimina `PLACAS_CAMARA_URL` con `Remove-Item Env:PLACAS_CAMARA_URL` en PowerShell o `unset PLACAS_CAMARA_URL` en Bash y vuelve a iniciar la API.
+
+## Comprobar el estado de la API
+
+La ruta `GET /health` responde sin cargar modelos ni abrir conexiones nuevas:
+
+```bash
+curl http://127.0.0.1:8000/health
+```
+
+Devuelve `estado` (`ok` si el detector está cargado), `base`, `modelo`, `ocr`, `mqtt` y `camara_automatica`. El campo MQTT es informativo: la conexión es diferida y se establece al publicar la primera decisión. En `camara_automatica` se indican si el modo automático está `configurada`, si sigue `activo`, el `ultimo_fotograma` recibido, el `ultimo_error` (si el último intento falló) y el número de `fotogramas` analizados.
+
+Antes de cargar los modelos, la API comprueba que `PLACAS_DB` exista y tenga la tabla `placas` con la columna `placa`. Si falta, el arranque se detiene con un mensaje que indica la ruta configurada en lugar de fallar en una consulta sin contexto.

@@ -51,6 +51,10 @@ class PublicadorMQTT:
             if not info.is_published():
                 raise OSError(f"No se publicó en {self.topic} antes de {self.timeout_s} s.")
 
+    def esta_conectado(self) -> bool:
+        with self._bloqueo:
+            return self._cliente is not None and self._cliente.is_connected()
+
     def cerrar(self) -> None:
         with self._bloqueo:
             if self._cliente is None:
