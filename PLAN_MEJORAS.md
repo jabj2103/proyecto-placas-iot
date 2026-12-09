@@ -64,3 +64,11 @@ Cada lote puede cerrarse en un commit independiente; no se debe publicar nada au
 - **M6 cerrado:** `verificar_base()` comprueba la existencia de `PLACAS_DB`, la tabla `placas` y la columna `placa` antes de cargar modelos, con mensajes precisos. `GET /health` informa de detector, base, motor OCR, conexión MQTT y estado del bucle automático; `PublicadorMQTT.esta_conectado()` expone el estado sin abrir conexiones nuevas.
 - **Verificación:** `py_compile` correcto, JSON del flow válido y arnés temporal con stubs que confirmó los tres puntos: origen manual/automático, preflight con base ausente y con esquema inválido, `/health` en `ok`, y un bucle que recibió un `RuntimeError` inesperado, siguió con la siguiente iteración y terminó limpio. No se usaron modelos reales ni cámara física.
 - **Queda del Lote A:** nada. Para el Lote B siguen abiertos M3 (parcial: ya existen `PLACAS_CAMARA_TIMEOUT_S` y `PLACAS_YOLO_ORDEN`), M4 (retención del CSV) y la instrumentación general.
+
+## Verificación empírica (2026-12-09)
+
+- Se usó el entorno virtual del repositorio (`.venv`, Python 3.12.13) con los modelos y dependencias disponibles, no el Python del sistema.
+- Regresión de las 60 capturas con `outputs/Repetir_60_FastPlate.py`: **60/60 exactas, 0 incorrectas, 0 inconclusas**, mediana de 576,8 ms en la API. El CSV quedó en `resultados/locales/`, carpeta ignorada por Git.
+- A/B del orden de escalas con `work/comparar_escalas.py` en el mismo entorno: con `640,320` se obtuvieron 57/60 exactas, 3 inconclusas, detección mediana de 629,7 ms y total de 686,8 ms; con `320,640` se obtuvieron **60/60 exactas, 0 inconclusas, detección de 561,2 ms y total de 616,9 ms**. En 8 casos hizo falta la segunda escala. La diferencia absoluta frente a la medición anterior (450,2 ms / 508,7 ms) se debe al entorno y la carga, pero la dirección del cambio se confirma: más exactitud y alrededor de un 10 % menos de tiempo.
+- Se corrigió un regreso detectado al ejecutar las pruebas: `Repetir_60_FastPlate.py` y `work/probar_calidad_jpeg.py` parcheaban `publish.single`, que dejó de existir al introducir `PublicadorMQTT`. Ahora parchean `publicador_mqtt.publicar`.
+- Sigue pendiente la prueba con cámara física y broker reales; aquí solo se verificó el procesamiento replayando los JPEG del bloque controlado.

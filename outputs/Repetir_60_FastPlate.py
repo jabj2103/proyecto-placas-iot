@@ -91,7 +91,7 @@ def main():
         cv2.setNumThreads(2)
         filas = []
         # La repetición conserva la decisión de la API y simula su envío a MQTT.
-        with patch.object(api.publish, "single"), TestClient(api.app) as cliente:
+        with patch.object(api.publicador_mqtt, "publicar"), TestClient(api.app) as cliente:
             enviar(cliente, casos[0], "calentamiento-fastplate")
             with destino.open("x", encoding="utf-8-sig", newline="") as archivo:
                 for numero, caso in enumerate(casos, 1):

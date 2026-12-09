@@ -3,7 +3,7 @@
 Uso:
     python work/comparar_escalas.py
 
-Mide exactitud y tiempo con (640, 320) —orden actual— y con (320, 640).
+Mide exactitud y tiempo con (640, 320), el orden anterior, y con (320, 640), el orden actual.
 No necesita cámara, broker ni API: usa los JPEG y el manifiesto del repositorio.
 """
 from __future__ import annotations
