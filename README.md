@@ -59,6 +59,8 @@ Con [`comparar_escalas.py`](work/comparar_escalas.py) se repitieron las mismas 6
 
 La detección bajó **58,5 ms (11,5 %)** y el pipeline completo **55,8 ms (10,3 %)**, sin lecturas incorrectas. En ocho casos el tamaño 320 no detectó la placa y se usó 640 como respaldo. El orden se controla con `PLACAS_YOLO_ORDEN`, cuyo valor por defecto es ahora `320,640`. Estas cifras no reemplazan los 139,2 ms del ensayo original: se midieron en otra sesión y con otra carga de CPU.
 
+Para placas pequeñas o lejanas, si `320,640` no encuentra cajas la API intenta un rescate a `960` con confianza `0.08` y filtros de forma; la candidata solo se acepta si el OCR lee un formato válido. Cuando FastPlateOCR no acepta el recorte directo, prueba recortes interiores del 10 %, 14 % y 18 %. Esto no cambió el corpus controlado (sigue en 60/60 con `320,640`) y permitió leer en vivo las hojas impresas a unos 2 m.
+
 [`comparacion_api_60.csv`](resultados/comparacion_api_60.csv) es el **CSV principal** para comparar los dos motores por caso. El índice de [`resultados/`](resultados/) indica cuándo consultar el segundo CSV y dónde están el Excel diligenciado, los registros y las fotos.
 
 ## Qué hace cada archivo Python

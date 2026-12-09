@@ -48,6 +48,11 @@ MAX_JPEG_PIXELES = 12_000_000
 UMBRAL_DETECTOR = 0.25
 UMBRAL_OCR = 0.70
 UMBRAL_FASTPLATE = 0.70
+# Rescate para objetos pequeños lejanos: solo se intenta si las escalas
+# normales no devuelven cajas. La caja debe superar filtros de forma y el
+# OCR debe leer una matrícula válida; si no, el fotograma cuenta como vacío.
+UMBRAL_RESCATE_DETECTOR = 0.08
+TAMANO_RESCATE_YOLO = 960
 CONTENCION_MINIMA_CAJAS = 0.90
 COBERTURA_MINIMA_CONTORNO = 0.90
 # El último carácter puede ser un dígito (ABC123) o una letra (ABC12D).
@@ -817,7 +822,46 @@ def procesar_captura(
             })
             if len(cajas):
                 break
+        # Rescate para placas pequeñas o con baja confianza: se buscan
+        # candidatas con forma de placa y solo se aceptan si el OCR lee
+        # una matrícula válida. Sin candidata válida, el fotograma sigue
+        # contando como vacío para el rearme automático.
+        candidatas_rescate = []
+        if not diagnostico.detecciones or not diagnostico.detecciones[-1]["cajas"]:
+            prediccion_rescate = detector.predict(
+                source=imagen, imgsz=TAMANO_RESCATE_YOLO, conf=UMBRAL_RESCATE_DETECTOR,
+                device="cpu", verbose=False,
+            )[0]
+            for coordenadas, confianza in zip(
+                prediccion_rescate.boxes.xyxy.tolist(), prediccion_rescate.boxes.conf.tolist()
+            ):
+                x1, y1, x2, y2 = coordenadas
+                ancho_caja, alto_caja = x2 - x1, y2 - y1
+                if ancho_caja < 100 or alto_caja < 25 or not 1.8 <= ancho_caja / alto_caja <= 4.5:
+                    continue
+                candidatas_rescate.append((
+                    confianza,
+                    {"xyxy": [float(v) for v in coordenadas], "confianza": round(confianza, 4)},
+                ))
+            candidatas_rescate.sort(key=lambda item: item[0], reverse=True)
     deteccion_ms = round((perf_counter() - inicio_deteccion) * 1000, 1)
+
+    if not diagnostico.detecciones or not diagnostico.detecciones[-1]["cajas"]:
+        aceptada_rescate = None
+        for _, caja_rescate in candidatas_rescate[:3]:
+            temporal = DiagnosticoCaptura()
+            try:
+                prueba = leer_captura_base(imagen, tesseract, [caja_rescate], temporal, fastplate=fastplate)
+            except Exception:
+                continue
+            if prueba.get("decision") != "NO CONCLUYENTE" or prueba.get("placa") is not None:
+                aceptada_rescate = caja_rescate
+                break
+        diagnostico.detecciones.append({
+            "tamano_entrada_yolo": TAMANO_RESCATE_YOLO,
+            "rescate": True,
+            "cajas": [aceptada_rescate] if aceptada_rescate else [],
+        })
 
     detecciones = diagnostico.detecciones[-1]["cajas"]
     inicio_lectura = perf_counter()
@@ -925,22 +969,56 @@ def leer_captura_base(
     return consultar_placa(placa, confianza, resultado, "Lectura aceptada y consulta exacta a SQLite completada.")
 
 
-def leer_recorte_fastplate(lector, recorte: np.ndarray, diagnostico: DiagnosticoCaptura, resultado: dict) -> dict:
-    # Se usa el recorte directo en color. ONNX aplica el tamaño de entrada del modelo.
+def _leer_fastplate(lector, recorte: np.ndarray, diagnostico: DiagnosticoCaptura, clave: str) -> tuple[str, float]:
+    # Se usa el recorte en color. ONNX aplica el tamaño de entrada del modelo.
     rgb = cv2.cvtColor(recorte, cv2.COLOR_BGR2RGB)
     prediccion = lector.run_one(rgb, return_confidence=True)
-    placa = prediccion.plate
+    placa = prediccion.plate or ""
     # El modelo tiene posiciones de relleno al final. Solo cuentan los caracteres leídos.
     confianza = float(min(prediccion.char_probs[:len(placa)])) if placa else 0.0
-    diagnostico.lecturas_ocr["fastplate_color"] = [(placa, confianza)]
+    diagnostico.lecturas_ocr[clave] = [(placa, confianza)]
+    return placa, confianza
+
+
+def leer_recorte_fastplate(lector, recorte: np.ndarray, diagnostico: DiagnosticoCaptura, resultado: dict) -> dict:
+    placa, confianza = _leer_fastplate(lector, recorte, diagnostico, "fastplate_color")
+    if FORMATO_PLACA.fullmatch(placa) and confianza >= UMBRAL_FASTPLATE:
+        return consultar_placa(placa, confianza, resultado, "Lectura de FastPlateOCR aceptada y consultada en SQLite.")
+
+    # Respaldo: el borde, los tornillos y el texto inferior de la placa
+    # sintética suelen leerse como un carácter extra a mayor distancia.
+    # Recortar hacia el interior elimina esos elementos sin tocar la
+    # matrícula; se prueban tres márgenes y se conserva la mejor lectura.
+    alto, ancho = recorte.shape[:2]
+    mejor_interior: tuple[str, float] | None = None
+    for fraccion in (0.10, 0.14, 0.18):
+        interior = recorte[
+            int(alto * fraccion):int(alto * (1 - fraccion)),
+            int(ancho * fraccion):int(ancho * (1 - fraccion)),
+        ]
+        if not interior.size or interior.shape[0] < 5 or interior.shape[1] < 5:
+            continue
+        clave = f"fastplate_interior{int(fraccion * 100)}"
+        placa_interior, confianza_interior = _leer_fastplate(lector, interior, diagnostico, clave)
+        if FORMATO_PLACA.fullmatch(placa_interior) and (
+            mejor_interior is None or confianza_interior > mejor_interior[1]
+        ):
+            mejor_interior = (placa_interior, confianza_interior)
+    if mejor_interior is not None and mejor_interior[1] >= UMBRAL_FASTPLATE:
+        return consultar_placa(
+            mejor_interior[0], mejor_interior[1], resultado,
+            "Lectura de FastPlateOCR aceptada y consultada en SQLite.",
+        )
+
+    # Sin lectura aceptada se conserva la tentativa válida, si existe.
+    if not FORMATO_PLACA.fullmatch(placa) and mejor_interior is not None:
+        placa, confianza = mejor_interior
     if not FORMATO_PLACA.fullmatch(placa):
         resultado["motivo"] = "FastPlateOCR no leyó una matrícula con formato ABC123 o ABC12D."
         return resultado
-    if confianza < UMBRAL_FASTPLATE:
-        resultado.update(placa=placa, confianza_ocr=round(confianza, 4))
-        resultado["motivo"] = "La lectura quedó por debajo del umbral de FastPlateOCR."
-        return resultado
-    return consultar_placa(placa, confianza, resultado, "Lectura de FastPlateOCR aceptada y consultada en SQLite.")
+    resultado.update(placa=placa, confianza_ocr=round(confianza, 4))
+    resultado["motivo"] = "La lectura quedó por debajo del umbral de FastPlateOCR."
+    return resultado
 
 
 def consultar_placa(placa: str, confianza: float, resultado: dict, motivo: str) -> dict:
