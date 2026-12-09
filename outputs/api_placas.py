@@ -60,7 +60,22 @@ PLACAS_DB = Path(os.getenv(
     "PLACAS_DB", str(Path.home() / "Desktop" / "ProyectoPlacas" / "placas.db")
 )).expanduser().resolve()
 EVIDENCIAS_DIR = Path(os.getenv("EVIDENCIAS_DIR", str(PLACAS_DB.parent / "evidencias_api"))).expanduser().resolve()
-FOTOGRAMAS_VACIOS_PARA_REARMAR = 3
+
+
+def fotogramas_rearme_desde_entorno() -> int:
+    valor = os.getenv("PLACAS_AUTO_REARME_FOTOGRAMAS", "3").strip()
+    try:
+        cantidad = int(valor)
+    except ValueError as error:
+        raise RuntimeError(
+            "PLACAS_AUTO_REARME_FOTOGRAMAS debe ser un entero de fotogramas vacíos, por ejemplo 2."
+        ) from error
+    if cantidad < 1:
+        raise RuntimeError("PLACAS_AUTO_REARME_FOTOGRAMAS debe ser al menos 1.")
+    return cantidad
+
+
+FOTOGRAMAS_VACIOS_PARA_REARMAR = fotogramas_rearme_desde_entorno()
 ESPERA_EVIDENCIA_INCONCLUSA_S = 2.0
 CAMARA_TIMEOUT_S = float(os.getenv("PLACAS_CAMARA_TIMEOUT_S", "3.0"))
 
