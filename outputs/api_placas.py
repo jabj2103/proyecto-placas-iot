@@ -51,8 +51,13 @@ UMBRAL_FASTPLATE = 0.70
 # Rescate para objetos pequeños lejanos: solo se intenta si las escalas
 # normales no devuelven cajas. La caja debe superar filtros de forma y el
 # OCR debe leer una matrícula válida; si no, el fotograma cuenta como vacío.
-UMBRAL_RESCATE_DETECTOR = 0.08
+UMBRAL_RESCATE_DETECTOR = 0.05
 TAMANO_RESCATE_YOLO = 960
+# Rescate por contorno para placas pequeñas que YOLO deja bajo el umbral:
+# solo se intenta si el rescate 960 no acepta ninguna candidata.
+MAX_CANDIDATAS_CONTORNO = 3
+AREA_MINIMA_CANDIDATA_CONTORNO = 0.0015
+AREA_MAXIMA_CANDIDATA_CONTORNO = 0.15
 CONTENCION_MINIMA_CAJAS = 0.90
 COBERTURA_MINIMA_CONTORNO = 0.90
 # El último carácter puede ser un dígito (ABC123) o una letra (ABC12D).
@@ -469,6 +474,71 @@ def buscar_esquinas_placa(recorte: np.ndarray, brillo_minimo: int = 90) -> np.nd
     return posibles[0]
 
 
+def _iou_cajas(primera, segunda) -> float:
+    x1, y1 = max(primera[0], segunda[0]), max(primera[1], segunda[1])
+    x2, y2 = min(primera[2], segunda[2]), min(primera[3], segunda[3])
+    cruce = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    area = (primera[2] - primera[0]) * (primera[3] - primera[1])
+    area += (segunda[2] - segunda[0]) * (segunda[3] - segunda[1])
+    return cruce / (area - cruce) if area > cruce else 0.0
+
+
+def buscar_candidatas_contorno(imagen: np.ndarray) -> list[dict]:
+    # Busca rectángulos con forma de placa en el cuadro completo. Primero
+    # el contorno amarillo ya usado en los recortes y, como respaldo, los
+    # contornos de bordes. La prioridad favorece cuadriláteros completos,
+    # alejados del borde de la imagen y con mayor área.
+    alto, ancho = imagen.shape[:2]
+    area_imagen = ancho * alto
+    ancho_minimo = max(40.0, ancho * 0.045)
+    alto_minimo = max(12.0, alto * 0.02)
+    candidatas: list[tuple[tuple[int, int, float], dict]] = []
+
+    def registrar(caja: list[float], area_contorno: float, clase: int, esquinas) -> None:
+        x, y, x2, y2 = caja
+        toca_borde = x <= 2 or y <= 2 or x2 >= ancho - 2 or y2 >= alto - 2
+        prioridad = (clase + (0 if esquinas is not None else 1), int(toca_borde), -area_contorno)
+        candidatas.append((prioridad, {"xyxy": [float(v) for v in caja], "confianza": 0.0}))
+
+    for orden_brillo, brillo in enumerate((90, 65)):
+        for contorno in contornos_amarillos(imagen, brillo):
+            envolvente = cv2.convexHull(contorno)
+            x, y, w, h = cv2.boundingRect(envolvente)
+            area = cv2.contourArea(envolvente)
+            if w < ancho_minimo or h < alto_minimo or not 1.8 <= w / h <= 4.5:
+                continue
+            if not AREA_MINIMA_CANDIDATA_CONTORNO * area_imagen <= area <= AREA_MAXIMA_CANDIDATA_CONTORNO * area_imagen:
+                continue
+            if area < 0.62 * w * h:
+                continue
+            registrar([x, y, x + w, y + h], area, orden_brillo * 2, esquinas_contorno(envolvente))
+
+    gris = cv2.GaussianBlur(cv2.cvtColor(imagen, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    bordes = cv2.Canny(gris, 50, 150)
+    bordes = cv2.morphologyEx(bordes, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8), iterations=1)
+    contornos, _ = cv2.findContours(bordes, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contorno in contornos:
+        area = cv2.contourArea(contorno)
+        if not AREA_MINIMA_CANDIDATA_CONTORNO * area_imagen <= area <= AREA_MAXIMA_CANDIDATA_CONTORNO * area_imagen:
+            continue
+        x, y, w, h = cv2.boundingRect(contorno)
+        if w < ancho_minimo or h < alto_minimo or not 1.8 <= w / h <= 4.5:
+            continue
+        if area < 0.55 * w * h:
+            continue
+        registrar([x, y, x + w, y + h], area, 4, esquinas_contorno(cv2.convexHull(contorno)))
+
+    candidatas.sort(key=lambda item: item[0])
+    seleccionadas: list[dict] = []
+    for _, caja in candidatas:
+        if any(_iou_cajas(caja["xyxy"], otra["xyxy"]) > 0.45 for otra in seleccionadas):
+            continue
+        seleccionadas.append(caja)
+        if len(seleccionadas) >= MAX_CANDIDATAS_CONTORNO:
+            break
+    return seleccionadas
+
+
 def rectificar_placa(recorte: np.ndarray, esquinas: np.ndarray, ancho: int, alto: int) -> np.ndarray:
     # Convierte la vista inclinada en una vista frontal aproximada para el OCR.
     destino = np.float32([[0, 0], [ancho - 1, 0], [ancho - 1, alto - 1], [0, alto - 1]])
@@ -837,7 +907,7 @@ def procesar_captura(
             ):
                 x1, y1, x2, y2 = coordenadas
                 ancho_caja, alto_caja = x2 - x1, y2 - y1
-                if ancho_caja < 100 or alto_caja < 25 or not 1.8 <= ancho_caja / alto_caja <= 4.5:
+                if ancho_caja < 70 or alto_caja < 18 or not 1.8 <= ancho_caja / alto_caja <= 4.5:
                     continue
                 candidatas_rescate.append((
                     confianza,
@@ -846,8 +916,11 @@ def procesar_captura(
             candidatas_rescate.sort(key=lambda item: item[0], reverse=True)
     deteccion_ms = round((perf_counter() - inicio_deteccion) * 1000, 1)
 
+    resultado_rescate = None
+    inicio_lectura_rescate = perf_counter()
     if not diagnostico.detecciones or not diagnostico.detecciones[-1]["cajas"]:
         aceptada_rescate = None
+        metodo_rescate = "yolo960"
         for _, caja_rescate in candidatas_rescate[:3]:
             temporal = DiagnosticoCaptura()
             try:
@@ -856,18 +929,56 @@ def procesar_captura(
                 continue
             if prueba.get("decision") != "NO CONCLUYENTE" or prueba.get("placa") is not None:
                 aceptada_rescate = caja_rescate
+                resultado_rescate = prueba
+                # Se reutiliza la lectura de validación para no repetir el OCR.
+                diagnostico.imagenes.update(temporal.imagenes)
+                diagnostico.entradas_ocr.update(temporal.entradas_ocr)
+                diagnostico.lecturas_ocr.update(temporal.lecturas_ocr)
+                diagnostico.recorte_xyxy = temporal.recorte_xyxy
+                diagnostico.esquinas_placa_xy = temporal.esquinas_placa_xy
+                diagnostico.cajas_agrupadas = temporal.cajas_agrupadas
                 break
+
+        # Último recurso: contornos rectangulares validados por el mismo OCR.
+        if resultado_rescate is None and fastplate is not None:
+            metodo_rescate = "contorno"
+            for caja_contorno in buscar_candidatas_contorno(imagen):
+                temporal = DiagnosticoCaptura()
+                try:
+                    prueba = leer_captura_base(imagen, tesseract, [caja_contorno], temporal, fastplate=fastplate)
+                except Exception:
+                    continue
+                # A diferencia del rescate YOLO, aquí solo cuenta una lectura
+                # firme: una matrícula tentativa de baja confianza en un
+                # contorno falso no debe detener la búsqueda ni bloquear el rearme.
+                if prueba.get("decision") != "NO CONCLUYENTE":
+                    aceptada_rescate = caja_contorno
+                    resultado_rescate = prueba
+                    diagnostico.imagenes.update(temporal.imagenes)
+                    diagnostico.entradas_ocr.update(temporal.entradas_ocr)
+                    diagnostico.lecturas_ocr.update(temporal.lecturas_ocr)
+                    diagnostico.recorte_xyxy = temporal.recorte_xyxy
+                    diagnostico.esquinas_placa_xy = temporal.esquinas_placa_xy
+                    diagnostico.cajas_agrupadas = temporal.cajas_agrupadas
+                    break
+
         diagnostico.detecciones.append({
             "tamano_entrada_yolo": TAMANO_RESCATE_YOLO,
             "rescate": True,
+            "metodo_rescate": metodo_rescate,
             "cajas": [aceptada_rescate] if aceptada_rescate else [],
         })
 
     detecciones = diagnostico.detecciones[-1]["cajas"]
-    inicio_lectura = perf_counter()
-    resultado = leer_captura_base(imagen, tesseract, detecciones, diagnostico, fastplate=fastplate)
-    resultado["deteccion_ms"] = deteccion_ms
-    resultado["lectura_ms"] = round((perf_counter() - inicio_lectura) * 1000, 1)
+    if resultado_rescate is not None:
+        resultado = resultado_rescate
+        resultado["deteccion_ms"] = deteccion_ms
+        resultado["lectura_ms"] = round((perf_counter() - inicio_lectura_rescate) * 1000, 1)
+    else:
+        inicio_lectura = perf_counter()
+        resultado = leer_captura_base(imagen, tesseract, detecciones, diagnostico, fastplate=fastplate)
+        resultado["deteccion_ms"] = deteccion_ms
+        resultado["lectura_ms"] = round((perf_counter() - inicio_lectura) * 1000, 1)
     if fastplate is not None or lector_lateral is None or resultado["decision"] != "NO CONCLUYENTE" or not detecciones:
         return resultado
     if resultado["motivo"] == "Tesseract produjo lecturas de matrícula distintas.":
@@ -1004,6 +1115,8 @@ def leer_recorte_fastplate(lector, recorte: np.ndarray, diagnostico: Diagnostico
             mejor_interior is None or confianza_interior > mejor_interior[1]
         ):
             mejor_interior = (placa_interior, confianza_interior)
+        if mejor_interior is not None and mejor_interior[1] >= 0.90:
+            break
     if mejor_interior is not None and mejor_interior[1] >= UMBRAL_FASTPLATE:
         return consultar_placa(
             mejor_interior[0], mejor_interior[1], resultado,
