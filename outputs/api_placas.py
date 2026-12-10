@@ -137,6 +137,9 @@ class DiagnosticoCaptura:
             carpeta = Path(tempfile.mkdtemp(prefix=f"{captura_id}-", dir=EVIDENCIAS_DIR))
             (carpeta / "original.jpg").write_bytes(self.original)
             for nombre, imagen in self.imagenes.items():
+                if nombre == "recorte_yolo.png" and imagen.shape[1] < 640:
+                    # Vista ampliada para el panel: el OCR ya usó el recorte original.
+                    imagen = _mejorar_para_ocr(imagen)
                 codificada, buffer = cv2.imencode(Path(nombre).suffix, imagen)
                 if not codificada:
                     raise OSError(f"No se pudo codificar {nombre}.")
@@ -541,9 +544,23 @@ def buscar_candidatas_contorno(imagen: np.ndarray) -> list[dict]:
 
 def rectificar_placa(recorte: np.ndarray, esquinas: np.ndarray, ancho: int, alto: int) -> np.ndarray:
     # Convierte la vista inclinada en una vista frontal aproximada para el OCR.
+    # INTER_CUBIC evita el aspecto borroso de la interpolación lineal al ampliar.
     destino = np.float32([[0, 0], [ancho - 1, 0], [ancho - 1, alto - 1], [0, alto - 1]])
     matriz = cv2.getPerspectiveTransform(esquinas, destino)
-    return cv2.warpPerspective(recorte, matriz, (ancho, alto))
+    return cv2.warpPerspective(recorte, matriz, (ancho, alto), flags=cv2.INTER_CUBIC)
+
+
+def _mejorar_para_ocr(imagen: np.ndarray) -> np.ndarray:
+    # Amplía recortes pequeños con Lanczos y aplica un realce moderado (unsharp).
+    # No crea detalle nuevo: sirve como respaldo cuando el recorte llega muy
+    # pequeño a FastPlateOCR y como vista ampliada del panel.
+    alto, ancho = imagen.shape[:2]
+    if 0 < ancho < 640:
+        imagen = cv2.resize(
+            imagen, (640, max(1, round(alto * 640 / ancho))), interpolation=cv2.INTER_LANCZOS4,
+        )
+    desenfoque = cv2.GaussianBlur(imagen, (0, 0), 3)
+    return np.clip(cv2.addWeighted(imagen, 1.7, desenfoque, -0.7, 0), 0, 255).astype(np.uint8)
 
 
 def aislar_linea_amarilla(recorte: np.ndarray) -> np.ndarray | None:
@@ -1123,9 +1140,34 @@ def leer_recorte_fastplate(lector, recorte: np.ndarray, diagnostico: Diagnostico
             "Lectura de FastPlateOCR aceptada y consultada en SQLite.",
         )
 
+    # Respaldo de realce: si el recorte llegó pequeño o borroso, se prueban el
+    # recorte ampliado con Lanczos+unsharp y, si existe, la vista rectificada.
+    mejor_realce: tuple[str, float] | None = None
+    candidatas_realce = [_mejorar_para_ocr(recorte)]
+    rectificada = diagnostico.imagenes.get("placa_rectificada.png")
+    if isinstance(rectificada, np.ndarray) and rectificada.size:
+        candidatas_realce.append(_mejorar_para_ocr(rectificada))
+    for indice, candidata_realce in enumerate(candidatas_realce):
+        placa_realce, confianza_realce = _leer_fastplate(
+            lector, candidata_realce, diagnostico, f"fastplate_realce{indice}",
+        )
+        if FORMATO_PLACA.fullmatch(placa_realce) and (
+            mejor_realce is None or confianza_realce > mejor_realce[1]
+        ):
+            mejor_realce = (placa_realce, confianza_realce)
+    if mejor_realce is not None and mejor_realce[1] >= UMBRAL_FASTPLATE:
+        return consultar_placa(
+            mejor_realce[0], mejor_realce[1], resultado,
+            "Lectura de FastPlateOCR aceptada tras realzar el recorte y consultada en SQLite.",
+        )
+
     # Sin lectura aceptada se conserva la tentativa válida, si existe.
     if not FORMATO_PLACA.fullmatch(placa) and mejor_interior is not None:
         placa, confianza = mejor_interior
+    if mejor_realce is not None and (
+        not FORMATO_PLACA.fullmatch(placa) or mejor_realce[1] > confianza
+    ):
+        placa, confianza = mejor_realce
     if not FORMATO_PLACA.fullmatch(placa):
         resultado["motivo"] = "FastPlateOCR no leyó una matrícula con formato ABC123 o ABC12D."
         return resultado
