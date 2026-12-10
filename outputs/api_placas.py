@@ -1181,9 +1181,67 @@ async def analizar_captura(
     return decision, diagnostico
 
 
+MOVIMIENTOS_POR_PLACA: dict[str, str] = {}
+
+
+def _saludos_segun_hora(hora: int) -> tuple[str, str]:
+    if hora < 12:
+        return "Buenos días", "Buen día"
+    if hora < 19:
+        return "Buenas tardes", "Buenas tardes"
+    return "Buenas noches", "Buenas noches"
+
+
+def anotar_movimiento_audio(decision: dict) -> dict:
+    # Con una sola cámara, el sentido se modela por placa: el primer
+    # registro tras el rearme es un ingreso y el siguiente, una salida.
+    # Este estado solo avanza en registrar_captura, es decir, una vez por
+    # evento publicado (no en cada fotograma analizado).
+    placa = decision.get("placa")
+    if decision.get("decision") != "REGISTRADA" or not isinstance(placa, str) or not FORMATO_PLACA.fullmatch(placa):
+        decision["movimiento"] = None
+        decision["mensaje_audio"] = None
+        return decision
+    movimiento = "salida" if MOVIMIENTOS_POR_PLACA.get(placa) == "ingreso" else "ingreso"
+    MOVIMIENTOS_POR_PLACA[placa] = movimiento
+    saludo_ingreso, saludo_salida = _saludos_segun_hora(datetime.now().astimezone().hour)
+    if movimiento == "ingreso":
+        mensaje = f"{saludo_ingreso}. Bienvenido. Ingreso registrado, placa {placa}."
+    else:
+        mensaje = f"Gracias por preferirnos. {saludo_salida}."
+    decision["movimiento"] = movimiento
+    decision["mensaje_audio"] = mensaje
+    return decision
+
+
+def hablar_en_servidor(mensaje: str | None) -> None:
+    # Altavoz del computador de la API, apagado por defecto: se activa con
+    # PLACAS_AUDIO_SERVIDOR=1. El panel también puede hablar el mismo texto
+    # con la voz del navegador; se usa uno u otro, no ambos a la vez.
+    if not mensaje or os.getenv("PLACAS_AUDIO_SERVIDOR", "0").strip().lower() not in {"1", "true", "si", "sí", "yes"}:
+        return
+    try:
+        espeak = shutil.which("espeak-ng") or shutil.which("espeak")
+        if espeak:
+            subprocess.Popen(
+                [espeak, "-v", "es", "-s", "165", mensaje],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            return
+        spd_say = shutil.which("spd-say")
+        if spd_say:
+            subprocess.Popen(
+                [spd_say, "-l", "es", mensaje],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+    except (OSError, ValueError) as error:
+        logger.warning("No se pudo reproducir el audio en el servidor: %s", error)
+
+
 async def registrar_captura(
     decision: dict, diagnostico: DiagnosticoCaptura, *, metricas: dict | None = None,
 ) -> None:
+    anotar_movimiento_audio(decision)
     captura_id = decision["captura_id"]
     # Primero guarda la evidencia. Después publica el resultado y la referencia a la carpeta.
     inicio = perf_counter()
@@ -1204,6 +1262,7 @@ async def registrar_captura(
     else:
         if metricas is not None:
             metricas["mqtt_ok"] = True
+        hablar_en_servidor(decision.get("mensaje_audio"))
     finally:
         if metricas is not None:
             metricas["mqtt_ms"] = round((perf_counter() - inicio) * 1000, 1)
