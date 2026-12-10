@@ -17,7 +17,7 @@ from itertools import combinations
 from math import isfinite
 from pathlib import Path
 from statistics import mean
-from threading import Lock
+from threading import Lock, Thread
 from time import perf_counter
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -1198,44 +1198,125 @@ def anotar_movimiento_audio(decision: dict) -> dict:
     # Este estado solo avanza en registrar_captura, es decir, una vez por
     # evento publicado (no en cada fotograma analizado).
     placa = decision.get("placa")
-    if decision.get("decision") != "REGISTRADA" or not isinstance(placa, str) or not FORMATO_PLACA.fullmatch(placa):
-        decision["movimiento"] = None
-        decision["mensaje_audio"] = None
+    placa_valida = isinstance(placa, str) and FORMATO_PLACA.fullmatch(placa)
+    # Deletrear la placa en el audio ayuda a que la voz la pronuncie carácter a carácter.
+    placa_audio = " ".join(placa) if placa_valida else ""
+    decision["movimiento"] = None
+    if not placa_valida:
+        decision["mensaje_audio"] = (
+            "Lectura no concluyente. No se identificó la placa."
+            if decision.get("decision") == "NO CONCLUYENTE" else None
+        )
         return decision
-    movimiento = "salida" if MOVIMIENTOS_POR_PLACA.get(placa) == "ingreso" else "ingreso"
-    MOVIMIENTOS_POR_PLACA[placa] = movimiento
-    saludo_ingreso, saludo_salida = _saludos_segun_hora(datetime.now().astimezone().hour)
-    if movimiento == "ingreso":
-        mensaje = f"{saludo_ingreso}. Bienvenido. Ingreso registrado, placa {placa}."
+    if decision.get("decision") == "REGISTRADA":
+        movimiento = "salida" if MOVIMIENTOS_POR_PLACA.get(placa) == "ingreso" else "ingreso"
+        MOVIMIENTOS_POR_PLACA[placa] = movimiento
+        saludo_ingreso, saludo_salida = _saludos_segun_hora(datetime.now().astimezone().hour)
+        if movimiento == "ingreso":
+            mensaje = f"{saludo_ingreso}. Bienvenido. Ingreso registrado, placa {placa_audio}."
+        else:
+            mensaje = f"Gracias por preferirnos. {saludo_salida}."
+        decision["movimiento"] = movimiento
+        decision["mensaje_audio"] = mensaje
+    elif decision.get("decision") == "NO REGISTRADA":
+        decision["mensaje_audio"] = f"Acceso denegado. La placa {placa_audio} no está registrada."
+    elif decision.get("decision") == "NO CONCLUYENTE":
+        decision["mensaje_audio"] = f"Lectura no concluyente. No se pudo confirmar la placa {placa_audio}."
     else:
-        mensaje = f"Gracias por preferirnos. {saludo_salida}."
-    decision["movimiento"] = movimiento
-    decision["mensaje_audio"] = mensaje
+        decision["mensaje_audio"] = None
     return decision
 
 
-def hablar_en_servidor(mensaje: str | None) -> None:
-    # Altavoz del computador de la API, apagado por defecto: se activa con
-    # PLACAS_AUDIO_SERVIDOR=1. El panel también puede hablar el mismo texto
-    # con la voz del navegador; se usa uno u otro, no ambos a la vez.
-    if not mensaje or os.getenv("PLACAS_AUDIO_SERVIDOR", "0").strip().lower() not in {"1", "true", "si", "sí", "yes"}:
-        return
+_LOCK_AUDIO = Lock()
+_VOZ_PIPER = None
+
+
+def _modelo_piper() -> Path | None:
+    configurado = os.getenv("PLACAS_AUDIO_PIPER_MODELO", "").strip()
+    if configurado:
+        ruta = Path(configurado).expanduser()
+        return ruta if ruta.is_file() else None
+    for ruta in (
+        Path.home() / ".local/share/proyecto-placas/piper/es_MX-claude-high.onnx",
+        Path(__file__).resolve().parent / "modelos" / "piper" / "es_MX-claude-high.onnx",
+    ):
+        if ruta.is_file():
+            return ruta
+    return None
+
+
+def _decir_con_piper(mensaje: str) -> bool:
+    # Voz neural femenina en español (Piper). Se sintetiza a un WAV temporal
+    # y se reproduce con el primer reproductor disponible. La voz cargada se
+    # reutiliza entre mensajes.
+    global _VOZ_PIPER
+    modelo = _modelo_piper()
+    if modelo is None:
+        return False
+    reproductor = shutil.which("paplay") or shutil.which("pw-play") or shutil.which("aplay")
+    if reproductor is None:
+        return False
+    try:
+        import wave
+
+        try:
+            from piper_tts import PiperVoice
+        except ImportError:
+            from piper import PiperVoice
+        if _VOZ_PIPER is None:
+            _VOZ_PIPER = PiperVoice.load(str(modelo))
+        descriptor, nombre_wav = tempfile.mkstemp(suffix=".wav", prefix="placas_audio_")
+        os.close(descriptor)
+        try:
+            with wave.open(nombre_wav, "wb") as wav:
+                _VOZ_PIPER.synthesize_wav(mensaje, wav)
+            subprocess.run([reproductor, nombre_wav], check=True, timeout=60,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            Path(nombre_wav).unlink(missing_ok=True)
+        return True
+    except Exception as error:
+        logger.warning("Falló la voz Piper; se usará el respaldo: %s", error)
+        return False
+
+
+def _decir_con_espeak(mensaje: str) -> None:
+    # Respaldo si Piper no está instalado: variante femenina de espeak-ng.
+    voz = os.getenv("PLACAS_AUDIO_VOZ_ESPEAK", "es-la+f3").strip() or "es-la+f3"
     try:
         espeak = shutil.which("espeak-ng") or shutil.which("espeak")
         if espeak:
             subprocess.Popen(
-                [espeak, "-v", "es", "-s", "165", mensaje],
+                [espeak, "-v", voz, "-s", "160", mensaje],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             return
         spd_say = shutil.which("spd-say")
         if spd_say:
             subprocess.Popen(
-                [spd_say, "-l", "es", mensaje],
+                [spd_say, "-l", "es", "-t", "female1", mensaje],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
     except (OSError, ValueError) as error:
         logger.warning("No se pudo reproducir el audio en el servidor: %s", error)
+
+
+def _decir_en_hilo(mensaje: str) -> None:
+    with _LOCK_AUDIO:
+        if not _decir_con_piper(mensaje):
+            _decir_con_espeak(mensaje)
+
+
+def hablar_en_servidor(mensaje: str | None) -> None:
+    # Altavoz del computador de la API, apagado por defecto: se activa con
+    # PLACAS_AUDIO_SERVIDOR=1. Se prefiere la voz neural de Piper
+    # (PLACAS_AUDIO_PIPER_MODELO) y, si no está, una variante femenina de
+    # espeak-ng. El panel también puede hablar el mismo texto con la voz del
+    # navegador; se usa uno u otro, no ambos a la vez. La síntesis y la
+    # reproducción corren en un hilo para no bloquear la captura.
+    if not mensaje or os.getenv("PLACAS_AUDIO_SERVIDOR", "0").strip().lower() not in {"1", "true", "si", "sí", "yes"}:
+        return
+    Thread(target=_decir_en_hilo, args=(mensaje,), daemon=True).start()
 
 
 async def registrar_captura(
