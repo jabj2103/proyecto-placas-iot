@@ -16,3 +16,7 @@ __pycache__/
 /outputs/CameraWebServerPlacas/config_local.h
 Thumbs.db
 .DS_Store
+
+# Documentos de apoyo locales: no forman parte del código del repositorio
+/PLAN_MEJORAS.md
+/docs/
