@@ -1384,7 +1384,9 @@ def anotar_movimiento_audio(decision: dict) -> dict:
         MOVIMIENTOS_POR_PLACA[placa] = movimiento
         saludo_ingreso, saludo_salida = _saludos_segun_hora(datetime.now().astimezone().hour)
         if movimiento == "ingreso":
-            mensaje = f"{saludo_ingreso}. Bienvenido. Ingreso registrado, placa {placa_audio}."
+            # La placa va al medio de la frase: si quedara al final, la voz
+            # neural a veces atenúa o pierde su última letra.
+            mensaje = f"{saludo_ingreso}. Ingreso registrado, placa {placa_audio}. Bienvenido."
         else:
             mensaje = f"Gracias por preferirnos. {saludo_salida}."
         decision["movimiento"] = movimiento
@@ -1392,7 +1394,9 @@ def anotar_movimiento_audio(decision: dict) -> dict:
     elif decision.get("decision") == "NO REGISTRADA":
         decision["mensaje_audio"] = f"Acceso denegado. La placa {placa_audio} no está registrada."
     elif decision.get("decision") == "NO CONCLUYENTE":
-        decision["mensaje_audio"] = f"Lectura no concluyente. No se pudo confirmar la placa {placa_audio}."
+        # Igual que en el ingreso: palabras después de la placa deletreada para
+        # que su última letra no quede en el final, donde la voz la atenúa.
+        decision["mensaje_audio"] = f"No se pudo confirmar la placa {placa_audio}. Lectura no concluyente, intente de nuevo."
     else:
         decision["mensaje_audio"] = None
     return decision
@@ -1441,6 +1445,10 @@ def _decir_con_piper(mensaje: str) -> bool:
         try:
             with wave.open(nombre_wav, "wb") as wav:
                 _VOZ_PIPER.synthesize_wav(mensaje, wav)
+                # 0,25 s de silencio al final: si el reproductor recorta la
+                # cola del archivo, lo que se pierde es silencio, no fonemas.
+                silencio = b"\x00" * (wav.getnchannels() * wav.getsampwidth())
+                wav.writeframes(silencio * int(wav.getframerate() * 0.25))
             subprocess.run([reproductor, nombre_wav], check=True, timeout=60,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         finally:
