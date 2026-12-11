@@ -122,13 +122,12 @@ void setup() {
   setupLedFlash();
 #endif
 
-  // Intenta conectar a la red primaria (casa) primero, luego secundaria (hotspot)
+  // Intenta conectar primero al hotspot (secundaria), luego a la red de casa (primaria)
   bool conectado = false;
   String ip_local;
 
-  // Secundaria: intentar hotspot si falla la primaria
-  const char *ssid_list[2] = {ssid_primario, ssid_secundario};
-  const char *pass_list[2] = {pass_primario, pass_secundario};
+  const char *ssid_list[2] = {ssid_secundario, ssid_primario};
+  const char *pass_list[2] = {pass_secundario, pass_primario};
 
   for (int i = 0; i < 2; i++) {
     WiFi.begin(ssid_list[i], pass_list[i]);

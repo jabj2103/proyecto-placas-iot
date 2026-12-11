@@ -162,19 +162,19 @@ Para abrir el panel desde el teléfono (misma LAN o Tailscale), define `PLACAS_B
 
 ### Prueba con hotspot del teléfono (cámara + PC fuera de casa)
 
-El firmware ahora soporta **dos redes**: primaria (casa) y secundaria (hotspot del teléfono). Para probar el sistema fuera de casa con datos móviles:
+El firmware soporta **dos redes**: el **hotspot del teléfono** (prioridad 1) y la red de casa (prioridad 2). Para probar el sistema fuera de casa con datos móviles:
 
 1. **Configura el hotspot** en tu teléfono (SSID `Haider`, contraseña `Haider01`).
-2. **Conecta el PC al hotspot** y averigua su IP en esa red (Linux/macOS: `ip -4 addr show scope global | grep -v docker | grep inet`; Windows: `ipconfig`). Anota la IP del PC en el hotspot (p. ej., `192.168.43.100`).
-3. **Edita `config_local.h`** (ignorado por Git) con los datos ya definidos:
+2. **Conecta el PC al hotspot** y averigua su IP en esa red (Linux/macOS: `ip -4 addr show scope global | grep -v docker | grep inet`; Windows: `ipconfig`). En la prueba del 2026-12-10 el PC quedó en `10.145.125.216` y la cámara en `10.145.125.154` (la IP de la cámara la asigna el teléfono por DHCP y puede variar: búscala en la red del hotspot o en el monitor serie, y apúntala en `PLACAS_CAMARA_URL` al arrancar la API).
+3. **Edita `config_local.h`** (ignorado por Git) con la IP del PC en el hotspot y los datos de ambas redes:
    ```cpp
    #define PLACAS_WIFI_SSID_PRIMARY "Paola wifi"
    #define PLACAS_WIFI_PASSWORD_PRIMARY "Paola23Haider@"
    #define PLACAS_WIFI_SSID_SECONDARY "Haider"
    #define PLACAS_WIFI_PASSWORD_SECONDARY "Haider01"
-   #define PLACAS_API_URL "http://<IP_DEL_PC_EN_HOTSPOT>:8000/capturas"
+   #define PLACAS_API_URL "http://10.145.125.216:8000/capturas"
    ```
-   La cámara intentará conectar a la red primaria; si no está disponible (fuera de casa), saltará a la secundaria automáticamente.
+   La cámara intenta **primero el hotspot**; si no lo encuentra, salta a la red de casa. Las dos credenciales quedan grabadas en el firmware, así que no hay que reflashear al volver a casa.
 4. **Flashea la cámara** con el sketch actualizado.
 5. **Enciende la cámara** con la powerbank (5 V / 2 A, cable corto). El monitor serie mostrará a qué red se conectó y su IP.
 6. **En el PC**, arranca la API y los servicios como de costumbre. La API ya escucha en `0.0.0.0:8000` y acepta clientes de la LAN del hotspot. El dashboard se abre desde el teléfono por Tailscale: `http://100.111.108.82:1880/dashboard/placas` (tu IP Tailscale puede variar; mira `tailscale ip -4` en el PC).
