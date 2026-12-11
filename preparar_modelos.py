@@ -1,4 +1,4 @@
-"""Descarga el detector y el lector desde sus fuentes originales."""
+"""Descarga el detector, el lector OCR y la voz Piper desde sus fuentes originales."""
 
 from pathlib import Path
 
@@ -21,6 +21,20 @@ def main():
         carpeta.mkdir(parents=True, exist_ok=True)
         download_model("cct-s-v2-global-model", save_directory=carpeta)
     print(f"FastPlateOCR disponible en: {carpeta}")
+
+    carpeta_voz = Path(__file__).resolve().parent / "outputs" / "modelos" / "piper"
+    archivos_voz = ("es_MX-claude-high.onnx", "es_MX-claude-high.onnx.json")
+    if all((carpeta_voz / nombre).is_file() for nombre in archivos_voz):
+        print(f"Voz Piper disponible en: {carpeta_voz}")
+    else:
+        try:
+            from piper_tts.download_voices import download_voice
+        except ImportError:
+            print("piper-tts no está instalado; se omite la voz neural (instala requirements.txt para obtenerla).")
+        else:
+            carpeta_voz.mkdir(parents=True, exist_ok=True)
+            download_voice("es_MX-claude-high", carpeta_voz)
+            print(f"Voz Piper disponible en: {carpeta_voz}")
 
 
 if __name__ == "__main__":

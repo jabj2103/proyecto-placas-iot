@@ -112,7 +112,7 @@ def main():
 
             torch.set_num_threads(2)
             cv2.setNumThreads(2)
-            with patch.object(api_placas.publish, "single"), TestClient(api_placas.app) as api:
+            with patch.object(api_placas.publicador_mqtt, "publicar"), TestClient(api_placas.app) as api:
                 try:
                     for calidad in (10, 15):
                         probar_ajuste(camara, api, calidad, esperada, tablas_piloto)

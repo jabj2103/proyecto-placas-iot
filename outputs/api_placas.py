@@ -2,6 +2,7 @@
 # localiza y lee la placa, consulta SQLite y publica la decisión para Node-RED.
 import asyncio
 import csv
+import ipaddress
 import json
 import logging
 import os
@@ -17,7 +18,7 @@ from itertools import combinations
 from math import isfinite
 from pathlib import Path
 from statistics import mean
-from threading import Lock
+from threading import Lock, Thread
 from time import perf_counter
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -26,18 +27,22 @@ import cv2
 import httpx
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from huggingface_hub import hf_hub_download
-from paho.mqtt import MQTTException, publish
+from paho.mqtt import MQTTException
 from PIL import Image, UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
 from ultralytics import YOLO
+
+from mqtt_placas import PublicadorMQTT
 
 
 # Mosquitto se alcanza desde la API por el puerto publicado en el computador.
 MQTT_HOST = "127.0.0.1"
 MQTT_PORT = 18884
 TOPIC_DECISIONES = "iot/final/placas/decisiones"
+publicador_mqtt = PublicadorMQTT(MQTT_HOST, MQTT_PORT, TOPIC_DECISIONES)
 MAX_JPEG_BYTES = 5 * 1024 * 1024
 MAX_JPEG_PIXELES = 12_000_000
 # Cada etapa tiene su propio umbral. La confianza de YOLO corresponde a la caja
@@ -45,6 +50,16 @@ MAX_JPEG_PIXELES = 12_000_000
 UMBRAL_DETECTOR = 0.25
 UMBRAL_OCR = 0.70
 UMBRAL_FASTPLATE = 0.70
+# Rescate para objetos pequeños lejanos: solo se intenta si las escalas
+# normales no devuelven cajas. La caja debe superar filtros de forma y el
+# OCR debe leer una matrícula válida; si no, el fotograma cuenta como vacío.
+UMBRAL_RESCATE_DETECTOR = 0.05
+TAMANO_RESCATE_YOLO = 960
+# Rescate por contorno para placas pequeñas que YOLO deja bajo el umbral:
+# solo se intenta si el rescate 960 no acepta ninguna candidata.
+MAX_CANDIDATAS_CONTORNO = 3
+AREA_MINIMA_CANDIDATA_CONTORNO = 0.0015
+AREA_MAXIMA_CANDIDATA_CONTORNO = 0.15
 CONTENCION_MINIMA_CAJAS = 0.90
 COBERTURA_MINIMA_CONTORNO = 0.90
 # El último carácter puede ser un dígito (ABC123) o una letra (ABC12D).
@@ -57,11 +72,56 @@ PLACAS_DB = Path(os.getenv(
     "PLACAS_DB", str(Path.home() / "Desktop" / "ProyectoPlacas" / "placas.db")
 )).expanduser().resolve()
 EVIDENCIAS_DIR = Path(os.getenv("EVIDENCIAS_DIR", str(PLACAS_DB.parent / "evidencias_api"))).expanduser().resolve()
-FOTOGRAMAS_VACIOS_PARA_REARMAR = 3
+
+
+def _banner_verdadero(valor: str) -> bool:
+    return valor.strip().lower() in {"1", "true", "si", "sí", "yes"}
+
+
+# El audio del computador queda activado por defecto. PLACAS_AUDIO_SERVIDOR=0
+# lo desactiva desde el arranque y el panel puede cambiarlo en tiempo de ejecución.
+AUDIO_SERVIDOR_ACTIVADO = _banner_verdadero(os.getenv("PLACAS_AUDIO_SERVIDOR", "1"))
+_LOCK_CONFIG_AUDIO = Lock()
+
+
+def audio_servidor_activado() -> bool:
+    with _LOCK_CONFIG_AUDIO:
+        return AUDIO_SERVIDOR_ACTIVADO
+
+
+def fotogramas_rearme_desde_entorno() -> int:
+    valor = os.getenv("PLACAS_AUTO_REARME_FOTOGRAMAS", "3").strip()
+    try:
+        cantidad = int(valor)
+    except ValueError as error:
+        raise RuntimeError(
+            "PLACAS_AUTO_REARME_FOTOGRAMAS debe ser un entero de fotogramas vacíos, por ejemplo 2."
+        ) from error
+    if cantidad < 1:
+        raise RuntimeError("PLACAS_AUTO_REARME_FOTOGRAMAS debe ser al menos 1.")
+    return cantidad
+
+
+FOTOGRAMAS_VACIOS_PARA_REARMAR = fotogramas_rearme_desde_entorno()
 ESPERA_EVIDENCIA_INCONCLUSA_S = 2.0
+CAMARA_TIMEOUT_S = float(os.getenv("PLACAS_CAMARA_TIMEOUT_S", "3.0"))
+
+
+def escalas_yolo_desde_entorno() -> tuple[int, ...]:
+    valor = os.getenv("PLACAS_YOLO_ORDEN", "320,640")
+    try:
+        escalas = tuple(int(parte.strip()) for parte in valor.split(","))
+    except ValueError as error:
+        raise RuntimeError(
+            "PLACAS_YOLO_ORDEN debe ser una lista de tamaños separados por coma, por ejemplo 320,640."
+        ) from error
+    if not escalas or any(tamano <= 0 for tamano in escalas):
+        raise RuntimeError("PLACAS_YOLO_ORDEN debe contener tamaños positivos.")
+    return escalas
 COLUMNAS_METRICAS_AUTO = (
     "hora_inicio", "intento", "intervalo_intentos_ms", "estado", "captura_id", "jpeg_ms", "jpeg_bytes",
-    "ancho", "alto", "procesamiento_ms", "cajas", "decision", "detalle", "evento_id", "guardado_ms",
+    "ancho", "alto", "procesamiento_ms", "deteccion_ms", "lectura_ms", "cajas", "decision", "detalle",
+    "evento_id", "guardado_ms",
     "evidencia_completa", "mqtt_ms", "mqtt_ok", "ciclo_ms",
 )
 
@@ -94,6 +154,9 @@ class DiagnosticoCaptura:
             carpeta = Path(tempfile.mkdtemp(prefix=f"{captura_id}-", dir=EVIDENCIAS_DIR))
             (carpeta / "original.jpg").write_bytes(self.original)
             for nombre, imagen in self.imagenes.items():
+                if nombre == "recorte_yolo.png" and imagen.shape[1] < 640:
+                    # Vista ampliada para el panel: el OCR ya usó el recorte original.
+                    imagen = _mejorar_para_ocr(imagen)
                 codificada, buffer = cv2.imencode(Path(nombre).suffix, imagen)
                 if not codificada:
                     raise OSError(f"No se pudo codificar {nombre}.")
@@ -187,6 +250,22 @@ def abrir_bd():
     return sqlite3.connect(f"{PLACAS_DB.as_uri()}?mode=ro", uri=True)
 
 
+def verificar_base() -> None:
+    # Comprueba la base antes de cargar modelos para fallar con un mensaje claro.
+    if not PLACAS_DB.is_file():
+        raise RuntimeError(
+            f"No se encontró la base de placas en {PLACAS_DB}. Configura PLACAS_DB con la ruta a placas.db."
+        )
+    try:
+        with closing(abrir_bd()) as bd:
+            columnas = {fila[1] for fila in bd.execute("PRAGMA table_info(placas)")}
+            if "placa" not in columnas:
+                raise RuntimeError(f"La base {PLACAS_DB} no tiene la tabla placas con la columna placa.")
+            bd.execute("SELECT placa FROM placas LIMIT 1").fetchone()
+    except sqlite3.Error as error:
+        raise RuntimeError(f"No se pudo leer la base de placas {PLACAS_DB}: {error}") from error
+
+
 def preparar_tesseract() -> str:
     ruta_windows = Path(os.getenv("ProgramFiles", r"C:\Program Files")) / "Tesseract-OCR" / "tesseract.exe"
     tesseract = os.getenv("TESSERACT_EXE") or shutil.which("tesseract")
@@ -218,17 +297,72 @@ def preparar_fastplate():
     )
 
 
+def validar_url_camara(camara: str) -> httpx.URL:
+    url = httpx.URL(camara.strip())
+    if url.scheme != "http" or not url.host or url.userinfo or url.path != "/" or url.query or url.fragment:
+        raise RuntimeError(
+            "Usa la URL base de CameraWebServer, por ejemplo http://192.168.1.65 (sin /capture ni parámetros)."
+        )
+    return url
+
+
+def intervalo_automatico_desde_entorno() -> float:
+    intervalo = float(os.getenv("PLACAS_AUTO_INTERVALO_S", "0.5"))
+    if not isfinite(intervalo) or intervalo <= 0:
+        raise RuntimeError("PLACAS_AUTO_INTERVALO_S debe ser un número de segundos mayor que cero.")
+    return intervalo
+
+
+async def iniciar_captura_automatica(app: FastAPI, url: httpx.URL, intervalo: float) -> None:
+    if app.state.estado_auto["activo"]:
+        raise RuntimeError("La captura automática ya está activa.")
+    if not isfinite(CAMARA_TIMEOUT_S) or CAMARA_TIMEOUT_S <= 0:
+        raise RuntimeError("PLACAS_CAMARA_TIMEOUT_S debe ser mayor que cero.")
+    detener = asyncio.Event()
+    tarea = asyncio.create_task(
+        capturar_automaticamente(app, url.copy_with(path="/capture"), intervalo, detener)
+    )
+    app.state.auto_control = {"detener": detener, "tarea": tarea}
+    app.state.estado_auto.update(configurada=True, activo=True, ultimo_error=None)
+    logger_auto.info("Captura automática activada para %s.", url)
+
+
+async def detener_captura_automatica(app: FastAPI) -> None:
+    control = getattr(app.state, "auto_control", None)
+    if control is None:
+        app.state.estado_auto["activo"] = False
+        return
+    control["detener"].set()
+    try:
+        await asyncio.wait_for(control["tarea"], timeout=15)
+    except TimeoutError:
+        logger_auto.warning("La captura automática tardó más de 15 s en cerrarse; se cancela.")
+        control["tarea"].cancel()
+        try:
+            await control["tarea"]
+        except (asyncio.CancelledError, Exception):
+            pass
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger_auto.error("Error al cerrar la captura automática: %s", error)
+    finally:
+        app.state.estado_auto["activo"] = False
+        app.state.auto_control = None
+        logger_auto.info("Captura automática desactivada.")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # El motor se selecciona una vez al arrancar y se carga solo el necesario.
     motor = os.getenv("PLACAS_OCR_MOTOR", "tesseract").strip().lower()
     if motor not in {"tesseract", "fastplate"}:
         raise RuntimeError("PLACAS_OCR_MOTOR debe ser tesseract o fastplate.")
+    app.state.escalas_yolo = escalas_yolo_desde_entorno()
     app.state.tesseract = preparar_tesseract() if motor == "tesseract" else None
     app.state.fastplate = preparar_fastplate() if motor == "fastplate" else None
 
-    with closing(abrir_bd()) as bd:
-        bd.execute("SELECT placa FROM placas LIMIT 1").fetchone()
+    verificar_base()
     pesos = hf_hub_download(
         repo_id="Koushim/yolov8-license-plate-detection",
         filename="best.pt",
@@ -245,36 +379,126 @@ async def lifespan(app: FastAPI):
         except (ImportError, OSError, RuntimeError) as error:
             raise RuntimeError("PLACAS_OCR_LATERAL requiere EasyOCR y sus pesos en inglés instalados.") from error
         logger.info("Verificación lateral con Tesseract y EasyOCR habilitada.")
+    app.state.estado_auto = {
+        "configurada": False,
+        "activo": False,
+        "ultimo_fotograma": None,
+        "ultimo_error": None,
+        "fotogramas": 0,
+    }
+    app.state.auto_control = None
     camara = os.getenv("PLACAS_CAMARA_URL", "").strip()
-    if not camara:
-        yield
-        return
-
-    url = httpx.URL(camara)
-    if url.scheme != "http" or not url.host or url.userinfo or url.path != "/" or url.query or url.fragment:
-        raise RuntimeError("Usa la URL base de CameraWebServer en PLACAS_CAMARA_URL, por ejemplo http://192.168.1.65.")
-    intervalo = float(os.getenv("PLACAS_AUTO_INTERVALO_S", "0.5"))
-    if not isfinite(intervalo) or intervalo <= 0:
-        raise RuntimeError("PLACAS_AUTO_INTERVALO_S debe ser un número de segundos mayor que cero.")
-    detener = asyncio.Event()
-    tarea = asyncio.create_task(capturar_automaticamente(app, url.copy_with(path="/capture"), intervalo, detener))
     try:
+        if camara:
+            url = validar_url_camara(camara)
+            await iniciar_captura_automatica(app, url, intervalo_automatico_desde_entorno())
         yield
     finally:
-        detener.set()
-        await tarea
+        await detener_captura_automatica(app)
+        publicador_mqtt.cerrar()
+
+
+def _origenes_permitidos() -> list[str]:
+    # Orígenes del panel para CORS. PLACAS_CORS_ORIGENES (separados por comas)
+    # permite sumar el acceso desde el teléfono por LAN/Tailscale sin tocar código.
+    origenes = [
+        "http://127.0.0.1:1880",
+        "http://localhost:1880",
+        "http://192.168.1.23:1880",
+    ]
+    origenes.extend(
+        origen.strip()
+        for origen in os.getenv("PLACAS_CORS_ORIGENES", "").split(",")
+        if origen.strip()
+    )
+    return origenes
 
 
 app = FastAPI(title="Reconocimiento de placas", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_origenes_permitidos(),
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+
+@app.get("/health")
+def ver_salud(request: Request) -> dict:
+    # Chequeo ligero: no carga modelos ni abre conexiones nuevas.
+    detector = getattr(request.app.state, "detector", None)
+    motor = "fastplate" if getattr(request.app.state, "fastplate", None) is not None else "tesseract"
+    return {
+        "estado": "ok" if detector is not None else "degradado",
+        "base": "ok",
+        "modelo": "ok" if detector is not None else "no cargado",
+        "ocr": motor,
+        "mqtt": "conectado" if publicador_mqtt.esta_conectado() else "sin conexion",
+        "audio_servidor": audio_servidor_activado(),
+        "camara_automatica": getattr(request.app.state, "estado_auto", {}),
+    }
+
+
+@app.post("/modo-automatico")
+async def controlar_modo_automatico(request: Request, cuerpo: dict) -> dict:
+    """Activa o desactiva la captura automática sin reiniciar la API."""
+    activar = cuerpo.get("activar")
+    if not isinstance(activar, bool):
+        raise HTTPException(400, 'Envía {"activar": true} o {"activar": false}.')
+    if activar:
+        camara = str(cuerpo.get("camara_url") or os.getenv("PLACAS_CAMARA_URL", "")).strip()
+        if not camara:
+            raise HTTPException(400, "Falta camara_url para activar la captura automática.")
+        try:
+            url = validar_url_camara(camara)
+            intervalo = float(cuerpo.get("intervalo_s", intervalo_automatico_desde_entorno()))
+            if not isfinite(intervalo) or intervalo <= 0:
+                raise ValueError("intervalo_s debe ser mayor que cero.")
+            await iniciar_captura_automatica(request.app, url, intervalo)
+        except (RuntimeError, ValueError, TypeError) as error:
+            raise HTTPException(400, str(error)) from error
+    else:
+        await detener_captura_automatica(request.app)
+    return {
+        "configurada": request.app.state.estado_auto["configurada"],
+        "activo": request.app.state.estado_auto["activo"],
+    }
+
+
+@app.post("/audio-servidor")
+def controlar_audio_servidor(cuerpo: dict) -> dict:
+    """Activa o desactiva la voz del computador sin reiniciar la API."""
+    global AUDIO_SERVIDOR_ACTIVADO
+    activado = cuerpo.get("activado")
+    if not isinstance(activado, bool):
+        raise HTTPException(400, 'Envía {"activado": true} o {"activado": false}.')
+    with _LOCK_CONFIG_AUDIO:
+        AUDIO_SERVIDOR_ACTIVADO = activado
+    return {"audio_servidor": activado}
+
+
+def _cliente_es_local(host: str) -> bool:
+    # Solo redes locales: loopback, LAN privada o el rango CGNAT de Tailscale
+    # (100.64.0.0/10), que `is_private` no marca como privado en Python 3.12.
+    try:
+        direccion = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (
+        direccion.is_loopback
+        or direccion.is_private
+        or direccion in ipaddress.ip_network("100.64.0.0/10")
+    )
 
 
 @app.get("/evidencias/{carpeta}/{vista}", response_class=FileResponse)
 def ver_evidencia(request: Request, carpeta: str, vista: Literal["foto", "recorte"]) -> FileResponse:
-    # El navegador del mismo computador pide una de las dos vistas del panel.
+    # El panel pide una de las dos vistas; se sirve solo a clientes locales
+    # (el mismo computador, la LAN de casa o Tailscale desde el teléfono).
     # Se aceptan nombres de carpeta válidos y los archivos previstos dentro de ella.
     if (
         request.client is None
-        or request.client.host not in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+        or not _cliente_es_local(request.client.host)
         or not re.fullmatch(r"[A-Za-z0-9_-]{1,73}", carpeta)
     ):
         raise HTTPException(404, "Imagen no disponible.")
@@ -382,11 +606,90 @@ def buscar_esquinas_placa(recorte: np.ndarray, brillo_minimo: int = 90) -> np.nd
     return posibles[0]
 
 
+def _iou_cajas(primera, segunda) -> float:
+    x1, y1 = max(primera[0], segunda[0]), max(primera[1], segunda[1])
+    x2, y2 = min(primera[2], segunda[2]), min(primera[3], segunda[3])
+    cruce = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    area = (primera[2] - primera[0]) * (primera[3] - primera[1])
+    area += (segunda[2] - segunda[0]) * (segunda[3] - segunda[1])
+    return cruce / (area - cruce) if area > cruce else 0.0
+
+
+def buscar_candidatas_contorno(imagen: np.ndarray) -> list[dict]:
+    # Busca rectángulos con forma de placa en el cuadro completo. Primero
+    # el contorno amarillo ya usado en los recortes y, como respaldo, los
+    # contornos de bordes. La prioridad favorece cuadriláteros completos,
+    # alejados del borde de la imagen y con mayor área.
+    alto, ancho = imagen.shape[:2]
+    area_imagen = ancho * alto
+    ancho_minimo = max(40.0, ancho * 0.045)
+    alto_minimo = max(12.0, alto * 0.02)
+    candidatas: list[tuple[tuple[int, int, float], dict]] = []
+
+    def registrar(caja: list[float], area_contorno: float, clase: int, esquinas) -> None:
+        x, y, x2, y2 = caja
+        toca_borde = x <= 2 or y <= 2 or x2 >= ancho - 2 or y2 >= alto - 2
+        prioridad = (clase + (0 if esquinas is not None else 1), int(toca_borde), -area_contorno)
+        candidatas.append((prioridad, {"xyxy": [float(v) for v in caja], "confianza": 0.0}))
+
+    for orden_brillo, brillo in enumerate((90, 65)):
+        for contorno in contornos_amarillos(imagen, brillo):
+            envolvente = cv2.convexHull(contorno)
+            x, y, w, h = cv2.boundingRect(envolvente)
+            area = cv2.contourArea(envolvente)
+            if w < ancho_minimo or h < alto_minimo or not 1.8 <= w / h <= 4.5:
+                continue
+            if not AREA_MINIMA_CANDIDATA_CONTORNO * area_imagen <= area <= AREA_MAXIMA_CANDIDATA_CONTORNO * area_imagen:
+                continue
+            if area < 0.62 * w * h:
+                continue
+            registrar([x, y, x + w, y + h], area, orden_brillo * 2, esquinas_contorno(envolvente))
+
+    gris = cv2.GaussianBlur(cv2.cvtColor(imagen, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    bordes = cv2.Canny(gris, 50, 150)
+    bordes = cv2.morphologyEx(bordes, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8), iterations=1)
+    contornos, _ = cv2.findContours(bordes, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contorno in contornos:
+        area = cv2.contourArea(contorno)
+        if not AREA_MINIMA_CANDIDATA_CONTORNO * area_imagen <= area <= AREA_MAXIMA_CANDIDATA_CONTORNO * area_imagen:
+            continue
+        x, y, w, h = cv2.boundingRect(contorno)
+        if w < ancho_minimo or h < alto_minimo or not 1.8 <= w / h <= 4.5:
+            continue
+        if area < 0.55 * w * h:
+            continue
+        registrar([x, y, x + w, y + h], area, 4, esquinas_contorno(cv2.convexHull(contorno)))
+
+    candidatas.sort(key=lambda item: item[0])
+    seleccionadas: list[dict] = []
+    for _, caja in candidatas:
+        if any(_iou_cajas(caja["xyxy"], otra["xyxy"]) > 0.45 for otra in seleccionadas):
+            continue
+        seleccionadas.append(caja)
+        if len(seleccionadas) >= MAX_CANDIDATAS_CONTORNO:
+            break
+    return seleccionadas
+
+
 def rectificar_placa(recorte: np.ndarray, esquinas: np.ndarray, ancho: int, alto: int) -> np.ndarray:
     # Convierte la vista inclinada en una vista frontal aproximada para el OCR.
+    # INTER_CUBIC evita el aspecto borroso de la interpolación lineal al ampliar.
     destino = np.float32([[0, 0], [ancho - 1, 0], [ancho - 1, alto - 1], [0, alto - 1]])
     matriz = cv2.getPerspectiveTransform(esquinas, destino)
-    return cv2.warpPerspective(recorte, matriz, (ancho, alto))
+    return cv2.warpPerspective(recorte, matriz, (ancho, alto), flags=cv2.INTER_CUBIC)
+
+
+def _mejorar_para_ocr(imagen: np.ndarray) -> np.ndarray:
+    # Amplía recortes pequeños con Lanczos y aplica un realce moderado (unsharp).
+    # No crea detalle nuevo: sirve como respaldo cuando el recorte llega muy
+    # pequeño a FastPlateOCR y como vista ampliada del panel.
+    alto, ancho = imagen.shape[:2]
+    if 0 < ancho < 640:
+        imagen = cv2.resize(
+            imagen, (640, max(1, round(alto * 640 / ancho))), interpolation=cv2.INTER_LANCZOS4,
+        )
+    desenfoque = cv2.GaussianBlur(imagen, (0, 0), 3)
+    return np.clip(cv2.addWeighted(imagen, 1.7, desenfoque, -0.7, 0), 0, 255).astype(np.uint8)
 
 
 def aislar_linea_amarilla(recorte: np.ndarray) -> np.ndarray | None:
@@ -707,7 +1010,7 @@ def leer_lateral_rectificada(imagen, rectificada, esquinas, tesseract, lector, d
 
 def procesar_captura(
     detector: YOLO, tesseract: str, contenido: bytearray, diagnostico: DiagnosticoCaptura, lector_lateral=None,
-    *, fastplate=None,
+    *, fastplate=None, escalas: tuple[int, ...] = (320, 640),
 ) -> dict:
     # Coordina la detección, la lectura base y el reintento lateral opcional.
     validar_jpeg(contenido)
@@ -718,9 +1021,10 @@ def procesar_captura(
     alto, ancho = imagen.shape[:2]
     diagnostico.resolucion = {"ancho": ancho, "alto": alto}
 
-    # La segunda escala de YOLO se usa cuando la primera no devuelve cajas.
+    # Se prueba la primera escala de YOLO y solo se usa la siguiente si no hay cajas.
+    inicio_deteccion = perf_counter()
     with bloqueo_detector:
-        for tamano in (640, 320):
+        for tamano in escalas:
             prediccion = detector.predict(
                 source=imagen, imgsz=tamano, conf=UMBRAL_DETECTOR, device="cpu", verbose=False,
             )[0]
@@ -734,9 +1038,93 @@ def procesar_captura(
             })
             if len(cajas):
                 break
+        # Rescate para placas pequeñas o con baja confianza: se buscan
+        # candidatas con forma de placa y solo se aceptan si el OCR lee
+        # una matrícula válida. Sin candidata válida, el fotograma sigue
+        # contando como vacío para el rearme automático.
+        candidatas_rescate = []
+        if not diagnostico.detecciones or not diagnostico.detecciones[-1]["cajas"]:
+            prediccion_rescate = detector.predict(
+                source=imagen, imgsz=TAMANO_RESCATE_YOLO, conf=UMBRAL_RESCATE_DETECTOR,
+                device="cpu", verbose=False,
+            )[0]
+            for coordenadas, confianza in zip(
+                prediccion_rescate.boxes.xyxy.tolist(), prediccion_rescate.boxes.conf.tolist()
+            ):
+                x1, y1, x2, y2 = coordenadas
+                ancho_caja, alto_caja = x2 - x1, y2 - y1
+                if ancho_caja < 70 or alto_caja < 18 or not 1.8 <= ancho_caja / alto_caja <= 4.5:
+                    continue
+                candidatas_rescate.append((
+                    confianza,
+                    {"xyxy": [float(v) for v in coordenadas], "confianza": round(confianza, 4)},
+                ))
+            candidatas_rescate.sort(key=lambda item: item[0], reverse=True)
+    deteccion_ms = round((perf_counter() - inicio_deteccion) * 1000, 1)
+
+    resultado_rescate = None
+    inicio_lectura_rescate = perf_counter()
+    if not diagnostico.detecciones or not diagnostico.detecciones[-1]["cajas"]:
+        aceptada_rescate = None
+        metodo_rescate = "yolo960"
+        for _, caja_rescate in candidatas_rescate[:3]:
+            temporal = DiagnosticoCaptura()
+            try:
+                prueba = leer_captura_base(imagen, tesseract, [caja_rescate], temporal, fastplate=fastplate)
+            except Exception:
+                continue
+            if prueba.get("decision") != "NO CONCLUYENTE" or prueba.get("placa") is not None:
+                aceptada_rescate = caja_rescate
+                resultado_rescate = prueba
+                # Se reutiliza la lectura de validación para no repetir el OCR.
+                diagnostico.imagenes.update(temporal.imagenes)
+                diagnostico.entradas_ocr.update(temporal.entradas_ocr)
+                diagnostico.lecturas_ocr.update(temporal.lecturas_ocr)
+                diagnostico.recorte_xyxy = temporal.recorte_xyxy
+                diagnostico.esquinas_placa_xy = temporal.esquinas_placa_xy
+                diagnostico.cajas_agrupadas = temporal.cajas_agrupadas
+                break
+
+        # Último recurso: contornos rectangulares validados por el mismo OCR.
+        if resultado_rescate is None and fastplate is not None:
+            metodo_rescate = "contorno"
+            for caja_contorno in buscar_candidatas_contorno(imagen):
+                temporal = DiagnosticoCaptura()
+                try:
+                    prueba = leer_captura_base(imagen, tesseract, [caja_contorno], temporal, fastplate=fastplate)
+                except Exception:
+                    continue
+                # A diferencia del rescate YOLO, aquí solo cuenta una lectura
+                # firme: una matrícula tentativa de baja confianza en un
+                # contorno falso no debe detener la búsqueda ni bloquear el rearme.
+                if prueba.get("decision") != "NO CONCLUYENTE":
+                    aceptada_rescate = caja_contorno
+                    resultado_rescate = prueba
+                    diagnostico.imagenes.update(temporal.imagenes)
+                    diagnostico.entradas_ocr.update(temporal.entradas_ocr)
+                    diagnostico.lecturas_ocr.update(temporal.lecturas_ocr)
+                    diagnostico.recorte_xyxy = temporal.recorte_xyxy
+                    diagnostico.esquinas_placa_xy = temporal.esquinas_placa_xy
+                    diagnostico.cajas_agrupadas = temporal.cajas_agrupadas
+                    break
+
+        diagnostico.detecciones.append({
+            "tamano_entrada_yolo": TAMANO_RESCATE_YOLO,
+            "rescate": True,
+            "metodo_rescate": metodo_rescate,
+            "cajas": [aceptada_rescate] if aceptada_rescate else [],
+        })
 
     detecciones = diagnostico.detecciones[-1]["cajas"]
-    resultado = leer_captura_base(imagen, tesseract, detecciones, diagnostico, fastplate=fastplate)
+    if resultado_rescate is not None:
+        resultado = resultado_rescate
+        resultado["deteccion_ms"] = deteccion_ms
+        resultado["lectura_ms"] = round((perf_counter() - inicio_lectura_rescate) * 1000, 1)
+    else:
+        inicio_lectura = perf_counter()
+        resultado = leer_captura_base(imagen, tesseract, detecciones, diagnostico, fastplate=fastplate)
+        resultado["deteccion_ms"] = deteccion_ms
+        resultado["lectura_ms"] = round((perf_counter() - inicio_lectura) * 1000, 1)
     if fastplate is not None or lector_lateral is None or resultado["decision"] != "NO CONCLUYENTE" or not detecciones:
         return resultado
     if resultado["motivo"] == "Tesseract produjo lecturas de matrícula distintas.":
@@ -838,22 +1226,83 @@ def leer_captura_base(
     return consultar_placa(placa, confianza, resultado, "Lectura aceptada y consulta exacta a SQLite completada.")
 
 
-def leer_recorte_fastplate(lector, recorte: np.ndarray, diagnostico: DiagnosticoCaptura, resultado: dict) -> dict:
-    # Se usa el recorte directo en color. ONNX aplica el tamaño de entrada del modelo.
+def _leer_fastplate(lector, recorte: np.ndarray, diagnostico: DiagnosticoCaptura, clave: str) -> tuple[str, float]:
+    # Se usa el recorte en color. ONNX aplica el tamaño de entrada del modelo.
     rgb = cv2.cvtColor(recorte, cv2.COLOR_BGR2RGB)
     prediccion = lector.run_one(rgb, return_confidence=True)
-    placa = prediccion.plate
+    placa = prediccion.plate or ""
     # El modelo tiene posiciones de relleno al final. Solo cuentan los caracteres leídos.
     confianza = float(min(prediccion.char_probs[:len(placa)])) if placa else 0.0
-    diagnostico.lecturas_ocr["fastplate_color"] = [(placa, confianza)]
+    diagnostico.lecturas_ocr[clave] = [(placa, confianza)]
+    return placa, confianza
+
+
+def leer_recorte_fastplate(lector, recorte: np.ndarray, diagnostico: DiagnosticoCaptura, resultado: dict) -> dict:
+    placa, confianza = _leer_fastplate(lector, recorte, diagnostico, "fastplate_color")
+    if FORMATO_PLACA.fullmatch(placa) and confianza >= UMBRAL_FASTPLATE:
+        return consultar_placa(placa, confianza, resultado, "Lectura de FastPlateOCR aceptada y consultada en SQLite.")
+
+    # Respaldo: el borde, los tornillos y el texto inferior de la placa
+    # sintética suelen leerse como un carácter extra a mayor distancia.
+    # Recortar hacia el interior elimina esos elementos sin tocar la
+    # matrícula; se prueban tres márgenes y se conserva la mejor lectura.
+    alto, ancho = recorte.shape[:2]
+    mejor_interior: tuple[str, float] | None = None
+    for fraccion in (0.10, 0.14, 0.18):
+        interior = recorte[
+            int(alto * fraccion):int(alto * (1 - fraccion)),
+            int(ancho * fraccion):int(ancho * (1 - fraccion)),
+        ]
+        if not interior.size or interior.shape[0] < 5 or interior.shape[1] < 5:
+            continue
+        clave = f"fastplate_interior{int(fraccion * 100)}"
+        placa_interior, confianza_interior = _leer_fastplate(lector, interior, diagnostico, clave)
+        if FORMATO_PLACA.fullmatch(placa_interior) and (
+            mejor_interior is None or confianza_interior > mejor_interior[1]
+        ):
+            mejor_interior = (placa_interior, confianza_interior)
+        if mejor_interior is not None and mejor_interior[1] >= 0.90:
+            break
+    if mejor_interior is not None and mejor_interior[1] >= UMBRAL_FASTPLATE:
+        return consultar_placa(
+            mejor_interior[0], mejor_interior[1], resultado,
+            "Lectura de FastPlateOCR aceptada y consultada en SQLite.",
+        )
+
+    # Respaldo de realce: si el recorte llegó pequeño o borroso, se prueban el
+    # recorte ampliado con Lanczos+unsharp y, si existe, la vista rectificada.
+    mejor_realce: tuple[str, float] | None = None
+    candidatas_realce = [_mejorar_para_ocr(recorte)]
+    rectificada = diagnostico.imagenes.get("placa_rectificada.png")
+    if isinstance(rectificada, np.ndarray) and rectificada.size:
+        candidatas_realce.append(_mejorar_para_ocr(rectificada))
+    for indice, candidata_realce in enumerate(candidatas_realce):
+        placa_realce, confianza_realce = _leer_fastplate(
+            lector, candidata_realce, diagnostico, f"fastplate_realce{indice}",
+        )
+        if FORMATO_PLACA.fullmatch(placa_realce) and (
+            mejor_realce is None or confianza_realce > mejor_realce[1]
+        ):
+            mejor_realce = (placa_realce, confianza_realce)
+    if mejor_realce is not None and mejor_realce[1] >= UMBRAL_FASTPLATE:
+        return consultar_placa(
+            mejor_realce[0], mejor_realce[1], resultado,
+            "Lectura de FastPlateOCR aceptada tras realzar el recorte y consultada en SQLite.",
+        )
+
+    # Sin lectura aceptada se conserva la tentativa válida, si existe.
+    if not FORMATO_PLACA.fullmatch(placa) and mejor_interior is not None:
+        placa, confianza = mejor_interior
+    if mejor_realce is not None and (
+        not FORMATO_PLACA.fullmatch(placa) or mejor_realce[1] > confianza
+    ):
+        placa, confianza = mejor_realce
     if not FORMATO_PLACA.fullmatch(placa):
         resultado["motivo"] = "FastPlateOCR no leyó una matrícula con formato ABC123 o ABC12D."
         return resultado
-    if confianza < UMBRAL_FASTPLATE:
-        resultado.update(placa=placa, confianza_ocr=round(confianza, 4))
-        resultado["motivo"] = "La lectura quedó por debajo del umbral de FastPlateOCR."
-        return resultado
-    return consultar_placa(placa, confianza, resultado, "Lectura de FastPlateOCR aceptada y consultada en SQLite.")
+    resultado.update(placa=placa, confianza_ocr=round(confianza, 4))
+    resultado["motivo"] = "La lectura quedó por debajo del umbral de FastPlateOCR."
+    return resultado
 
 
 def consultar_placa(placa: str, confianza: float, resultado: dict, motivo: str) -> dict:
@@ -882,6 +1331,7 @@ async def analizar_captura(
         resultado = await run_in_threadpool(
             procesar_captura, app.state.detector, app.state.tesseract, contenido, diagnostico,
             app.state.lector_lateral, fastplate=fastplate,
+            escalas=getattr(app.state, "escalas_yolo", (320, 640)),
         )
     except Exception as error:
         if not automatica and diagnostico.original is not None:
@@ -896,16 +1346,233 @@ async def analizar_captura(
         **resultado,
         "ocr": motor,
         "simulada": False,
+        "origen": "automatico" if automatica else "manual",
         "procesamiento_ms": round((perf_counter() - inicio) * 1000, 1),
     }
-    if automatica:
-        decision["origen"] = "automatico"
     return decision, diagnostico
+
+
+MOVIMIENTOS_POR_PLACA: dict[str, str] = {}
+
+
+def _saludos_segun_hora(hora: int) -> tuple[str, str]:
+    if hora < 12:
+        return "Buenos días", "Buen día"
+    if hora < 19:
+        return "Buenas tardes", "Buenas tardes"
+    return "Buenas noches", "Buenas noches"
+
+
+def anotar_movimiento_audio(decision: dict) -> dict:
+    # Con una sola cámara, el sentido se modela por placa: el primer
+    # registro tras el rearme es un ingreso y el siguiente, una salida.
+    # Este estado solo avanza en registrar_captura, es decir, una vez por
+    # evento publicado (no en cada fotograma analizado).
+    placa = decision.get("placa")
+    placa_valida = isinstance(placa, str) and FORMATO_PLACA.fullmatch(placa)
+    # Deletrear la placa en el audio ayuda a que la voz la pronuncie carácter a carácter.
+    placa_audio = " ".join(placa) if placa_valida else ""
+    decision["movimiento"] = None
+    if not placa_valida:
+        decision["mensaje_audio"] = (
+            "Lectura no concluyente. No se identificó la placa."
+            if decision.get("decision") == "NO CONCLUYENTE" else None
+        )
+        return decision
+    if decision.get("decision") == "REGISTRADA":
+        movimiento = "salida" if MOVIMIENTOS_POR_PLACA.get(placa) == "ingreso" else "ingreso"
+        MOVIMIENTOS_POR_PLACA[placa] = movimiento
+        saludo_ingreso, saludo_salida = _saludos_segun_hora(datetime.now().astimezone().hour)
+        if movimiento == "ingreso":
+            # La placa va al medio de la frase: si quedara al final, la voz
+            # neural a veces atenúa o pierde su última letra.
+            mensaje = f"{saludo_ingreso}. Ingreso registrado, placa {placa_audio}. Bienvenido."
+        else:
+            mensaje = f"Gracias por preferirnos. {saludo_salida}."
+        decision["movimiento"] = movimiento
+        decision["mensaje_audio"] = mensaje
+    elif decision.get("decision") == "NO REGISTRADA":
+        decision["mensaje_audio"] = f"Acceso denegado. La placa {placa_audio} no está registrada."
+    elif decision.get("decision") == "NO CONCLUYENTE":
+        # Igual que en el ingreso: palabras después de la placa deletreada para
+        # que su última letra no quede en el final, donde la voz la atenúa.
+        decision["mensaje_audio"] = f"No se pudo confirmar la placa {placa_audio}. Lectura no concluyente, intente de nuevo."
+    else:
+        decision["mensaje_audio"] = None
+    return decision
+
+
+_LOCK_AUDIO = Lock()
+_VOZ_PIPER = None
+
+
+def _modelo_piper() -> Path | None:
+    configurado = os.getenv("PLACAS_AUDIO_PIPER_MODELO", "").strip()
+    if configurado:
+        ruta = Path(configurado).expanduser()
+        return ruta if ruta.is_file() else None
+    for ruta in (
+        Path.home() / ".local/share/proyecto-placas/piper/es_MX-claude-high.onnx",
+        Path(__file__).resolve().parent / "modelos" / "piper" / "es_MX-claude-high.onnx",
+    ):
+        if ruta.is_file():
+            return ruta
+    return None
+
+
+# WAV por evento: archivo intermedio del anuncio que se reproduce en el
+# altavoz del computador de la API. La voz del navegador se retiró del panel:
+# el único audio es el del servidor.
+ANUNCIOS_DIR = Path(tempfile.gettempdir()) / "placas_anuncios"
+
+
+def _ruta_anuncio(captura_id: str) -> Path:
+    return ANUNCIOS_DIR / f"{captura_id}.wav"
+
+
+def _barrer_anuncios_viejos() -> None:
+    # Conserva solo los WAV recientes de este directorio temporal.
+    try:
+        ahora = datetime.now().timestamp()
+        for archivo in ANUNCIOS_DIR.glob("*.wav"):
+            try:
+                if ahora - archivo.stat().st_mtime > 600:
+                    archivo.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _sintetizar_piper(mensaje: str, ruta: Path) -> bool:
+    # Escribe el anuncio en `ruta` con renombre atómico (nadie lee un WAV a
+    # medio escribir). La voz cargada se reutiliza entre mensajes.
+    global _VOZ_PIPER
+    modelo = _modelo_piper()
+    if modelo is None:
+        return False
+    try:
+        import wave
+
+        try:
+            from piper_tts import PiperVoice
+        except ImportError:
+            from piper import PiperVoice
+        if _VOZ_PIPER is None:
+            _VOZ_PIPER = PiperVoice.load(str(modelo))
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        temporal = ruta.parent / (ruta.stem + ".tmp.wav")
+        with wave.open(str(temporal), "wb") as wav:
+            _VOZ_PIPER.synthesize_wav(mensaje, wav)
+            # 0,25 s de silencio al final: si el reproductor recorta la
+            # cola del archivo, lo que se pierde es silencio, no fonemas.
+            silencio = b"\x00" * (wav.getnchannels() * wav.getsampwidth())
+            wav.writeframes(silencio * int(wav.getframerate() * 0.25))
+        temporal.replace(ruta)
+        return True
+    except Exception as error:
+        logger.warning("Falló la voz Piper al sintetizar el anuncio: %s", error)
+        return False
+
+
+def _sintetizar_espeak(mensaje: str, ruta: Path) -> bool:
+    # Respaldo a archivo si Piper no está disponible: la misma voz femenina
+    # del altavoz, escrita a WAV antes de reproducirla.
+    voz = os.getenv("PLACAS_AUDIO_VOZ_ESPEAK", "es-la+f3").strip() or "es-la+f3"
+    espeak = shutil.which("espeak-ng") or shutil.which("espeak")
+    if not espeak:
+        return False
+    try:
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        temporal = ruta.parent / (ruta.stem + ".tmp.wav")
+        subprocess.run(
+            [espeak, "-v", voz, "-s", "160", "-w", str(temporal), mensaje],
+            check=True, timeout=30,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        temporal.replace(ruta)
+        return True
+    except (OSError, subprocess.SubprocessError) as error:
+        logger.warning("Falló espeak-ng al sintetizar el anuncio: %s", error)
+        return False
+
+
+def _reproducir_wav(ruta: Path) -> None:
+    reproductor = shutil.which("paplay") or shutil.which("pw-play") or shutil.which("aplay")
+    if reproductor is None:
+        return
+    try:
+        subprocess.run([reproductor, str(ruta)], timeout=60,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        logger.warning("No se pudo reproducir el anuncio en el servidor: %s", error)
+
+
+def _decir_con_espeak(mensaje: str) -> None:
+    # Respaldo si Piper no está instalado: variante femenina de espeak-ng.
+    voz = os.getenv("PLACAS_AUDIO_VOZ_ESPEAK", "es-la+f3").strip() or "es-la+f3"
+    try:
+        espeak = shutil.which("espeak-ng") or shutil.which("espeak")
+        if espeak:
+            subprocess.Popen(
+                [espeak, "-v", voz, "-s", "160", mensaje],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            return
+        spd_say = shutil.which("spd-say")
+        if spd_say:
+            subprocess.Popen(
+                [spd_say, "-l", "es", "-t", "female1", mensaje],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+    except (OSError, ValueError) as error:
+        logger.warning("No se pudo reproducir el audio en el servidor: %s", error)
+
+
+def _decir_en_hilo(mensaje: str, captura_id: str | None) -> None:
+    with _LOCK_AUDIO:
+        if not audio_servidor_activado():
+            # Único audio: el altavoz del servidor. Apagado, no se sintetiza.
+            return
+        ruta: Path | None = None
+        if captura_id and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", captura_id):
+            candidata = _ruta_anuncio(captura_id)
+            if _sintetizar_piper(mensaje, candidata) or _sintetizar_espeak(mensaje, candidata):
+                _barrer_anuncios_viejos()
+                ruta = candidata
+        if ruta is None:
+            # Sin WAV reutilizable (evento sin id o síntesis fallida): se
+            # sintetiza a un temporal, se reproduce y se borra.
+            descriptor, nombre_wav = tempfile.mkstemp(suffix=".wav", prefix="placas_audio_")
+            os.close(descriptor)
+            temporal = Path(nombre_wav)
+            try:
+                if _sintetizar_piper(mensaje, temporal):
+                    _reproducir_wav(temporal)
+                else:
+                    _decir_con_espeak(mensaje)
+            finally:
+                temporal.unlink(missing_ok=True)
+            return
+        _reproducir_wav(ruta)
+
+
+def hablar_en_servidor(mensaje: str | None, captura_id: str | None = None) -> None:
+    # Anuncio por evento. Se prefiere la voz neural de Piper
+    # (PLACAS_AUDIO_PIPER_MODELO) y, si no está, una variante femenina de
+    # espeak-ng. El único audio es el altavoz del computador de la API: si
+    # la voz del servidor está apagada no se sintetiza ni suena nada. La
+    # síntesis corre en un hilo para no
+    # bloquear la captura ni la publicación MQTT.
+    if not mensaje:
+        return
+    Thread(target=_decir_en_hilo, args=(mensaje, captura_id), daemon=True).start()
 
 
 async def registrar_captura(
     decision: dict, diagnostico: DiagnosticoCaptura, *, metricas: dict | None = None,
 ) -> None:
+    anotar_movimiento_audio(decision)
     captura_id = decision["captura_id"]
     # Primero guarda la evidencia. Después publica el resultado y la referencia a la carpeta.
     inicio = perf_counter()
@@ -917,16 +1584,8 @@ async def registrar_captura(
         )
     inicio = perf_counter()
     try:
-        await run_in_threadpool(
-            publish.single,
-            TOPIC_DECISIONES,
-            payload=json.dumps(decision),
-            qos=1,
-            retain=False,
-            hostname=MQTT_HOST,
-            port=MQTT_PORT,
-        )
-    except (OSError, MQTTException) as error:
+        await run_in_threadpool(publicador_mqtt.publicar, json.dumps(decision))
+    except (OSError, MQTTException, RuntimeError) as error:
         if metricas is not None:
             metricas["mqtt_ok"] = False
         logger.warning("Error al publicar %s: %s", captura_id, error)
@@ -934,6 +1593,7 @@ async def registrar_captura(
     else:
         if metricas is not None:
             metricas["mqtt_ok"] = True
+        hablar_en_servidor(decision.get("mensaje_audio"), captura_id)
     finally:
         if metricas is not None:
             metricas["mqtt_ms"] = round((perf_counter() - inicio) * 1000, 1)
@@ -1006,12 +1666,16 @@ async def informar_metricas_auto(archivo: Path, filas: list[dict]) -> None:
         logger_auto.warning("No se pudieron escribir las métricas en %s: %s", archivo, error)
     promedios = []
     for campo, etiqueta in (
-        ("jpeg_ms", "JPEG"), ("procesamiento_ms", "análisis"), ("guardado_ms", "guardado"), ("mqtt_ms", "MQTT"),
+        ("jpeg_ms", "JPEG"), ("deteccion_ms", "YOLO"), ("lectura_ms", "OCR/BD"),
+        ("procesamiento_ms", "análisis"), ("guardado_ms", "guardado"), ("mqtt_ms", "MQTT"),
     ):
-        valores = [fila[campo] for fila in filas if campo in fila and fila["estado"] != "error_camara"]
+        valores = [fila[campo] for fila in filas if fila.get(campo) is not None and fila["estado"] != "error_camara"]
         if valores:
             promedios.append(f"{etiqueta} {mean(valores):.0f} ms")
-    errores = sum(fila["estado"] in ("error_camara", "error_analisis") for fila in filas)
+    errores = sum(
+        fila["estado"] in ("error_camara", "error_analisis", "error_registro") or fila.get("mqtt_ok") is False
+        for fila in filas
+    )
     repetidos = sum(fila["estado"] == "jpeg_repetido" for fila in filas)
     logger_auto.info("Tiempos medios | %s | errores: %d | JPEG repetidos: %d", " / ".join(promedios) or "sin tiempos", errores, repetidos)
     filas.clear()
@@ -1035,7 +1699,7 @@ async def capturar_automaticamente(app: FastAPI, url: httpx.URL, intervalo: floa
     logger_auto.info("Captura automática en %s (intervalo objetivo %.2f s).", url, intervalo)
     if medir:
         logger_auto.info("CSV de diagnóstico: %s", archivo_metricas)
-    async with httpx.AsyncClient(timeout=3.0, trust_env=False) as cliente:
+    async with httpx.AsyncClient(timeout=CAMARA_TIMEOUT_S, trust_env=False) as cliente:
         while not detener.is_set():
             inicio = perf_counter()
             espera_objetivo = intervalo
@@ -1049,6 +1713,7 @@ async def capturar_automaticamente(app: FastAPI, url: httpx.URL, intervalo: floa
                     "estado": "error_camara",
                 }
                 inicio_anterior = inicio
+            fase = "camara"
             try:
                 contenido, timestamp = await pedir_fotograma(cliente, url)
                 if metricas is not None:
@@ -1057,6 +1722,7 @@ async def capturar_automaticamente(app: FastAPI, url: httpx.URL, intervalo: floa
                         jpeg_bytes=len(contenido), estado="jpeg_repetido",
                     )
                 if timestamp is None or timestamp != ultimo_timestamp:
+                    fase = "analisis"
                     captura_id = f"auto-{sesion}-{fotogramas + 1}"
                     if metricas is not None:
                         metricas["estado"] = "error_analisis"
@@ -1067,22 +1733,34 @@ async def capturar_automaticamente(app: FastAPI, url: httpx.URL, intervalo: floa
                     if metricas is not None:
                         metricas.update(
                             captura_id=captura_id, estado="analizado", **resolucion, decision=decision["decision"],
-                            procesamiento_ms=decision["procesamiento_ms"], cajas=len(diagnostico.detecciones[-1]["cajas"]),
-                            detalle=decision["motivo"],
+                            procesamiento_ms=decision["procesamiento_ms"],
+                            deteccion_ms=decision.get("deteccion_ms"), lectura_ms=decision.get("lectura_ms"),
+                            cajas=len(diagnostico.detecciones[-1]["cajas"]), detalle=decision["motivo"],
                         )
                     fotogramas += 1
                     ultimo_timestamp = timestamp
+                    app.state.estado_auto.update(
+                        ultimo_fotograma=datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                        ultimo_error=None,
+                        fotogramas=fotogramas,
+                    )
                     evidencia = paso.observar(decision, diagnostico)
                     if evidencia is not None:
+                        fase = "registro"
                         await registrar_automatica(*evidencia, metricas=metricas)
                 error_anterior = None
-            except (httpx.HTTPError, HTTPException, cv2.error) as error:
+            except Exception as error:
+                # Un fallo inesperado de OCR, ONNX o E/S no debe detener el bucle.
                 mensaje = (str(error) or type(error).__name__).splitlines()[0]
                 if metricas is not None:
                     metricas.setdefault("jpeg_ms", round((perf_counter() - inicio) * 1000, 1))
+                    metricas["estado"] = f"error_{fase}"
                     metricas["detalle"] = mensaje
                 if mensaje != error_anterior:
-                    logger_auto.warning("Captura automática: %s. Se volverá a intentar.", mensaje)
+                    logger_auto.warning(
+                        "Captura automática (%s): %s. Se volverá a intentar.", type(error).__name__, mensaje,
+                    )
+                app.state.estado_auto["ultimo_error"] = mensaje
                 error_anterior = mensaje
                 espera_objetivo = max(1.0, intervalo)
 
@@ -1111,3 +1789,4 @@ async def capturar_automaticamente(app: FastAPI, url: httpx.URL, intervalo: floa
             filas.append(cierre)
     if filas:
         await informar_metricas_auto(archivo_metricas, filas)
+    app.state.estado_auto["activo"] = False

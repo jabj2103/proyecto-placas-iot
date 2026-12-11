@@ -10,8 +10,13 @@ __pycache__/
 /datos_locales/
 /resultados/locales/
 /work/ocr_comparacion/modelos/
+/outputs/modelos/piper/
 /outputs/Resultados_FastPlate_60_*.csv
 /outputs/*_local.registros/
 /outputs/CameraWebServerPlacas/config_local.h
 Thumbs.db
 .DS_Store
+
+# Documentos de apoyo locales: no forman parte del código del repositorio
+/PLAN_MEJORAS.md
+/docs/

@@ -11,7 +11,7 @@ services:
     depends_on:
       - placas-mqtt
     ports:
-      - "127.0.0.1:1880:1880"
+      - "${PLACAS_BIND:-127.0.0.1}:1880:1880"
     volumes:
       - node-red-data:/data
 

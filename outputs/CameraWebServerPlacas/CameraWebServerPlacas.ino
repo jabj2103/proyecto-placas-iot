@@ -14,8 +14,10 @@
 #include "config_ejemplo.h"
 #endif
 
-const char *ssid = PLACAS_WIFI_SSID;
-const char *password = PLACAS_WIFI_PASSWORD;
+const char *ssid_primario = PLACAS_WIFI_SSID_PRIMARY;
+const char *pass_primario = PLACAS_WIFI_PASSWORD_PRIMARY;
+const char *ssid_secundario = PLACAS_WIFI_SSID_SECONDARY;
+const char *pass_secundario = PLACAS_WIFI_PASSWORD_SECONDARY;
 extern const char API_CAPTURAS[] = PLACAS_API_URL;
 
 void startCameraServer();
@@ -93,9 +95,17 @@ void setup() {
     s->set_brightness(s, 1);   // up the brightness just a bit
     s->set_saturation(s, -2);  // lower the saturation
   }
-  // drop down frame size for higher initial frame rate
+  // Persistencia: SVGA 800x600 con quality=40 y exposición automática.
+  // Medido 2026-12-10, 10 capturas por configuración (work/barrido_camara_tiempo.py):
+  // HD/q50 2749 ms de ciclo, VGA/q40 1523 ms, SVGA/q40 811 ms. En la prueba
+  // de estrés tras el flash, SVGA/q40 dio 923 ms de mediana y 8/10 dentro de 2 s.
+  // El corpus controlado sigue en 60/60 exactas a SVGA/q40
+  // (work/validar_resolucion_ocr.py). VGA/q30 era más rápido pero perdió el
+  // caso C051 (1,5 m y 25°), y la exposición fija aec_value=20 dejaba el
+  // brillo en 7.9 frente a 70.6 de AEC: se descartan ambas opciones.
   if (config.pixel_format == PIXFORMAT_JPEG) {
-    s->set_framesize(s, FRAMESIZE_QVGA);
+    s->set_framesize(s, FRAMESIZE_SVGA);
+    s->set_quality(s, 40);
   }
 
 #if defined(CAMERA_MODEL_M5STACK_WIDE) || defined(CAMERA_MODEL_M5STACK_ESP32CAM)
@@ -112,21 +122,43 @@ void setup() {
   setupLedFlash();
 #endif
 
-  WiFi.begin(ssid, password);
-  WiFi.setSleep(false);
+  // Intenta conectar primero al hotspot (secundaria), luego a la red de casa (primaria)
+  bool conectado = false;
+  String ip_local;
 
-  Serial.print("WiFi connecting");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
+  const char *ssid_list[2] = {ssid_secundario, ssid_primario};
+  const char *pass_list[2] = {pass_secundario, pass_primario};
+
+  for (int i = 0; i < 2; i++) {
+    WiFi.begin(ssid_list[i], pass_list[i]);
+    WiFi.setSleep(false);
+    Serial.printf("Conectando a red %d (%s)... ", i+1, ssid_list[i]);
+    int attempts = 0;
+    while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+      delay(500);
+      Serial.print(".");
+      attempts++;
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+      conectado = true;
+      ip_local = WiFi.localIP().toString();
+      Serial.println("");
+      Serial.print("Conectado! IP: ");
+      Serial.println(ip_local);
+      break;
+    }
+    Serial.println("fallo");
   }
-  Serial.println("");
-  Serial.println("WiFi connected");
+
+  if (!conectado) {
+    Serial.println("No se pudo conectar a ninguna red. Reiniciando...");
+    ESP.restart();
+  }
 
   startCameraServer();
 
   Serial.print("Camera Ready! Use 'http://");
-  Serial.print(WiFi.localIP());
+  Serial.print(ip_local);
   Serial.println("' to connect");
 }
 
