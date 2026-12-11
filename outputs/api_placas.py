@@ -518,22 +518,6 @@ def ver_evidencia(request: Request, carpeta: str, vista: Literal["foto", "recort
     raise HTTPException(404, "Imagen no disponible.")
 
 
-@app.get("/anuncios/{captura_id}", response_class=FileResponse)
-def ver_anuncio(request: Request, captura_id: str) -> FileResponse:
-    # WAV del anuncio del evento, para el panel del teléfono. Mientras la
-    # síntesis está en curso responde 404 y el panel reintenta unos segundos.
-    if (
-        request.client is None
-        or not _cliente_es_local(request.client.host)
-        or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", captura_id)
-    ):
-        raise HTTPException(404, "Audio no disponible.")
-    archivo = _ruta_anuncio(captura_id)
-    if not archivo.is_file():
-        raise HTTPException(404, "Audio no disponible.")
-    return FileResponse(archivo, media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
-
-
 def validar_jpeg(contenido: bytearray) -> None:
     # Verifica el formato y el tamaño descomprimido antes de usar OpenCV y YOLO.
     if not contenido.startswith(b"\xff\xd8\xff"):
@@ -1436,10 +1420,9 @@ def _modelo_piper() -> Path | None:
     return None
 
 
-# WAV por evento: el panel del teléfono reproduce la misma voz de Piper por
-# HTTP, porque Chrome Android descarta speechSynthesis cuando el anuncio no
-# nace de un gesto del usuario (llega por websocket), pero sí permite un
-# <audio> después de tocar el botón de voz una vez.
+# WAV por evento: archivo intermedio del anuncio que se reproduce en el
+# altavoz del computador de la API. La voz del navegador se retiró del panel:
+# el único audio es el del servidor.
 ANUNCIOS_DIR = Path(tempfile.gettempdir()) / "placas_anuncios"
 
 
@@ -1448,8 +1431,7 @@ def _ruta_anuncio(captura_id: str) -> Path:
 
 
 def _barrer_anuncios_viejos() -> None:
-    # Conserva solo los WAV recientes; el panel los pide pocos segundos
-    # después del evento.
+    # Conserva solo los WAV recientes de este directorio temporal.
     try:
         ahora = datetime.now().timestamp()
         for archivo in ANUNCIOS_DIR.glob("*.wav"):
@@ -1463,8 +1445,8 @@ def _barrer_anuncios_viejos() -> None:
 
 
 def _sintetizar_piper(mensaje: str, ruta: Path) -> bool:
-    # Escribe el anuncio en `ruta` con renombre atómico (el panel nunca lee
-    # un WAV a medio escribir). La voz cargada se reutiliza entre mensajes.
+    # Escribe el anuncio en `ruta` con renombre atómico (nadie lee un WAV a
+    # medio escribir). La voz cargada se reutiliza entre mensajes.
     global _VOZ_PIPER
     modelo = _modelo_piper()
     if modelo is None:
@@ -1495,7 +1477,7 @@ def _sintetizar_piper(mensaje: str, ruta: Path) -> bool:
 
 def _sintetizar_espeak(mensaje: str, ruta: Path) -> bool:
     # Respaldo a archivo si Piper no está disponible: la misma voz femenina
-    # del altavoz, pero escrita a WAV para que el panel también la oiga.
+    # del altavoz, escrita a WAV antes de reproducirla.
     voz = os.getenv("PLACAS_AUDIO_VOZ_ESPEAK", "es-la+f3").strip() or "es-la+f3"
     espeak = shutil.which("espeak-ng") or shutil.which("espeak")
     if not espeak:
@@ -1549,19 +1531,18 @@ def _decir_con_espeak(mensaje: str) -> None:
 
 def _decir_en_hilo(mensaje: str, captura_id: str | None) -> None:
     with _LOCK_AUDIO:
+        if not audio_servidor_activado():
+            # Único audio: el altavoz del servidor. Apagado, no se sintetiza.
+            return
         ruta: Path | None = None
         if captura_id and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", captura_id):
-            # El WAV se genera siempre que hay captura_id, aunque el altavoz
-            # del PC esté apagado: es lo que reproduce el panel del teléfono.
             candidata = _ruta_anuncio(captura_id)
             if _sintetizar_piper(mensaje, candidata) or _sintetizar_espeak(mensaje, candidata):
                 _barrer_anuncios_viejos()
                 ruta = candidata
         if ruta is None:
-            # Sin WAV reutilizable (evento sin id o síntesis fallida): solo
-            # altavoz, a un temporal que se borra al terminar.
-            if not audio_servidor_activado():
-                return
+            # Sin WAV reutilizable (evento sin id o síntesis fallida): se
+            # sintetiza a un temporal, se reproduce y se borra.
             descriptor, nombre_wav = tempfile.mkstemp(suffix=".wav", prefix="placas_audio_")
             os.close(descriptor)
             temporal = Path(nombre_wav)
@@ -1573,17 +1554,15 @@ def _decir_en_hilo(mensaje: str, captura_id: str | None) -> None:
             finally:
                 temporal.unlink(missing_ok=True)
             return
-        if audio_servidor_activado():
-            _reproducir_wav(ruta)
+        _reproducir_wav(ruta)
 
 
 def hablar_en_servidor(mensaje: str | None, captura_id: str | None = None) -> None:
     # Anuncio por evento. Se prefiere la voz neural de Piper
     # (PLACAS_AUDIO_PIPER_MODELO) y, si no está, una variante femenina de
-    # espeak-ng. El WAV queda en ANUNCIOS_DIR para que el panel del teléfono
-    # reproduzca la misma voz por HTTP (ver ver_anuncio); el altavoz del PC
-    # suena solo si la voz del servidor está activa, y el panel puede apagar
-    # una salida sin apagar la otra. La síntesis corre en un hilo para no
+    # espeak-ng. El único audio es el altavoz del computador de la API: si
+    # la voz del servidor está apagada no se sintetiza ni suena nada. La
+    # síntesis corre en un hilo para no
     # bloquear la captura ni la publicación MQTT.
     if not mensaje:
         return
