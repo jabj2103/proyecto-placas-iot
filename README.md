@@ -180,6 +180,17 @@ El firmware soporta **dos redes**: el **hotspot del teléfono** (prioridad 1) y 
 6. **En el PC**, arranca la API y los servicios como de costumbre. La API ya escucha en `0.0.0.0:8000` y acepta clientes de la LAN del hotspot. El dashboard se abre desde el teléfono por Tailscale: `http://100.111.108.82:1880/dashboard/placas` (tu IP Tailscale puede variar; mira `tailscale ip -4` en el PC).
 7. **Consumo de datos**: a SVGA `quality=40` cada foto pesa ~20–40 KB. En modo automático (1 foto cada 2 s) son ~50–100 MB/hora. Ajusta el intervalo si tu plan de datos es limitado.
 
+### Inicio y apagado rápidos para demostración (Linux)
+
+Con todo ya preparado una vez (`.venv`, modelos con `preparar_modelos.py`, firmware grabado y `.env` local con `PLACAS_BIND=0.0.0.0`), la demostración se levanta y se apaga con dos scripts de la raíz del repositorio:
+
+```bash
+./iniciar_demo.sh   # detecta las IP del PC y de la cámara, levanta Docker + API y activa automática y audio del servidor
+./apagar_demo.sh    # detiene la API y los contenedores, sin borrar evidencias ni datos
+```
+
+`iniciar_demo.sh` localiza la ESP32-CAM en la red del hotspot (IP indicada con `--camara-ip`, la última conocida o un barrido de la subred buscando `/status`), reutiliza la API si ya está sana (`--reiniciar-api` la arranca de nuevo) y deja el registro de arranque en `/tmp/placas-demo/api.log`. Con `./iniciar_demo.sh --help` se muestra el detalle de opciones.
+
 Para usar Tesseract, instala el ejecutable con el idioma `eng`, establece `PLACAS_OCR_MOTOR=tesseract` y reinicia Uvicorn. Si el ejecutable queda fuera del `PATH`, configura `TESSERACT_EXE` con su ruta. La confirmación lateral requiere además `easyocr==1.7.2`, sus pesos de inglés en caché y `PLACAS_OCR_LATERAL=1`. La consola de la API indica el modo activo en las respuestas.
 
 Para iniciar la captura guiada, usa `& $python .\outputs\Captura_guiada_placas.py` en PowerShell o `python outputs/Captura_guiada_placas.py` desde el entorno activado en Linux. Crea `resultados/locales/`, copia allí la planilla vacía, selecciónala en la ventana e indica la IP de CameraWebServer. Si elegiste una ruta de evidencias distinta de `resultados/locales/evidencias`, configura el mismo `EVIDENCIAS_DIR` en la terminal que abre la herramienta.
