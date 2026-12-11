@@ -46,7 +46,7 @@ Se tomaron 60 fotos en casa con la ESP32-CAM en SXGA (1280 × 1024). Las matríc
 | Repetición con Tesseract y confirmación de EasyOCR | 24/60 | 4 | 32 | 6/30 |
 | Repetición con FastPlateOCR | **53/60** | **0** | **7** | **24/30** |
 
-Se eligió FastPlateOCR para el arranque de ejemplo porque dio **53 lecturas exactas de 60 (88,3 %)** con el recorte YOLO en color. En los siete casos inconclusos se detectaron varias cajas candidatas y la API se abstuvo porque no pudo asociarlas a una sola placa. Al comparar los mismos JPEG, la mediana de procesamiento dentro de la API fue de **139,2 ms** con FastPlateOCR y **1.813,6 ms** con Tesseract y confirmación de EasyOCR. En una repetición aparte de FastPlateOCR se obtuvo una mediana de **109,2 ms**. Queda pendiente validar el desempeño con vehículos en el parqueadero.
+Se eligió FastPlateOCR para el arranque de ejemplo porque dio **53 lecturas exactas de 60 (88,3 %)** con el recorte YOLO en color. En los siete casos inconclusos se detectaron varias cajas candidatas y la API se abstuvo porque no pudo asociarlas a una sola placa. Al comparar los mismos JPEG, la mediana de procesamiento dentro de la API fue de **139,2 ms** con FastPlateOCR y **1.813,6 ms** con Tesseract y confirmación de EasyOCR. En una repetición aparte de FastPlateOCR se obtuvo una mediana de **109,2 ms**. El desempeño con vehículos se validó después, el 4 de diciembre de 2026, en una prueba automática en el parqueadero de la Universidad de Cartagena (843 fotos analizadas de 1.137 solicitudes, a 1280 × 1024); esas cifras corresponden a la versión evaluada en campo y se detallan en el informe del proyecto.
 
 ### Mejora del orden de escalas de YOLO
 
