@@ -2,6 +2,7 @@
 # localiza y lee la placa, consulta SQLite y publica la decisión para Node-RED.
 import asyncio
 import csv
+import ipaddress
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ import cv2
 import httpx
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from huggingface_hub import hf_hub_download
 from paho.mqtt import MQTTException
@@ -70,6 +72,21 @@ PLACAS_DB = Path(os.getenv(
     "PLACAS_DB", str(Path.home() / "Desktop" / "ProyectoPlacas" / "placas.db")
 )).expanduser().resolve()
 EVIDENCIAS_DIR = Path(os.getenv("EVIDENCIAS_DIR", str(PLACAS_DB.parent / "evidencias_api"))).expanduser().resolve()
+
+
+def _banner_verdadero(valor: str) -> bool:
+    return valor.strip().lower() in {"1", "true", "si", "sí", "yes"}
+
+
+# El audio del computador queda activado por defecto. PLACAS_AUDIO_SERVIDOR=0
+# lo desactiva desde el arranque y el panel puede cambiarlo en tiempo de ejecución.
+AUDIO_SERVIDOR_ACTIVADO = _banner_verdadero(os.getenv("PLACAS_AUDIO_SERVIDOR", "1"))
+_LOCK_CONFIG_AUDIO = Lock()
+
+
+def audio_servidor_activado() -> bool:
+    with _LOCK_CONFIG_AUDIO:
+        return AUDIO_SERVIDOR_ACTIVADO
 
 
 def fotogramas_rearme_desde_entorno() -> int:
@@ -280,6 +297,61 @@ def preparar_fastplate():
     )
 
 
+def validar_url_camara(camara: str) -> httpx.URL:
+    url = httpx.URL(camara.strip())
+    if url.scheme != "http" or not url.host or url.userinfo or url.path != "/" or url.query or url.fragment:
+        raise RuntimeError(
+            "Usa la URL base de CameraWebServer, por ejemplo http://192.168.1.65 (sin /capture ni parámetros)."
+        )
+    return url
+
+
+def intervalo_automatico_desde_entorno() -> float:
+    intervalo = float(os.getenv("PLACAS_AUTO_INTERVALO_S", "0.5"))
+    if not isfinite(intervalo) or intervalo <= 0:
+        raise RuntimeError("PLACAS_AUTO_INTERVALO_S debe ser un número de segundos mayor que cero.")
+    return intervalo
+
+
+async def iniciar_captura_automatica(app: FastAPI, url: httpx.URL, intervalo: float) -> None:
+    if app.state.estado_auto["activo"]:
+        raise RuntimeError("La captura automática ya está activa.")
+    if not isfinite(CAMARA_TIMEOUT_S) or CAMARA_TIMEOUT_S <= 0:
+        raise RuntimeError("PLACAS_CAMARA_TIMEOUT_S debe ser mayor que cero.")
+    detener = asyncio.Event()
+    tarea = asyncio.create_task(
+        capturar_automaticamente(app, url.copy_with(path="/capture"), intervalo, detener)
+    )
+    app.state.auto_control = {"detener": detener, "tarea": tarea}
+    app.state.estado_auto.update(configurada=True, activo=True, ultimo_error=None)
+    logger_auto.info("Captura automática activada para %s.", url)
+
+
+async def detener_captura_automatica(app: FastAPI) -> None:
+    control = getattr(app.state, "auto_control", None)
+    if control is None:
+        app.state.estado_auto["activo"] = False
+        return
+    control["detener"].set()
+    try:
+        await asyncio.wait_for(control["tarea"], timeout=15)
+    except TimeoutError:
+        logger_auto.warning("La captura automática tardó más de 15 s en cerrarse; se cancela.")
+        control["tarea"].cancel()
+        try:
+            await control["tarea"]
+        except (asyncio.CancelledError, Exception):
+            pass
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger_auto.error("Error al cerrar la captura automática: %s", error)
+    finally:
+        app.state.estado_auto["activo"] = False
+        app.state.auto_control = None
+        logger_auto.info("Captura automática desactivada.")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # El motor se selecciona una vez al arrancar y se carga solo el necesario.
@@ -314,38 +386,41 @@ async def lifespan(app: FastAPI):
         "ultimo_error": None,
         "fotogramas": 0,
     }
+    app.state.auto_control = None
     camara = os.getenv("PLACAS_CAMARA_URL", "").strip()
-    if not camara:
-        try:
-            yield
-        finally:
-            publicador_mqtt.cerrar()
-        return
-
-    url = httpx.URL(camara)
-    if url.scheme != "http" or not url.host or url.userinfo or url.path != "/" or url.query or url.fragment:
-        raise RuntimeError("Usa la URL base de CameraWebServer en PLACAS_CAMARA_URL, por ejemplo http://192.168.1.65.")
-    intervalo = float(os.getenv("PLACAS_AUTO_INTERVALO_S", "0.5"))
-    if not isfinite(intervalo) or intervalo <= 0:
-        raise RuntimeError("PLACAS_AUTO_INTERVALO_S debe ser un número de segundos mayor que cero.")
-    if not isfinite(CAMARA_TIMEOUT_S) or CAMARA_TIMEOUT_S <= 0:
-        raise RuntimeError("PLACAS_CAMARA_TIMEOUT_S debe ser un número de segundos mayor que cero.")
-    app.state.estado_auto.update(configurada=True, activo=True)
-    detener = asyncio.Event()
-    tarea = asyncio.create_task(capturar_automaticamente(app, url.copy_with(path="/capture"), intervalo, detener))
     try:
+        if camara:
+            url = validar_url_camara(camara)
+            await iniciar_captura_automatica(app, url, intervalo_automatico_desde_entorno())
         yield
     finally:
-        detener.set()
-        try:
-            await tarea
-        except Exception as error:
-            logger_auto.error("Error al cerrar la captura automática: %s", error)
-        finally:
-            publicador_mqtt.cerrar()
+        await detener_captura_automatica(app)
+        publicador_mqtt.cerrar()
+
+
+def _origenes_permitidos() -> list[str]:
+    # Orígenes del panel para CORS. PLACAS_CORS_ORIGENES (separados por comas)
+    # permite sumar el acceso desde el teléfono por LAN/Tailscale sin tocar código.
+    origenes = [
+        "http://127.0.0.1:1880",
+        "http://localhost:1880",
+        "http://192.168.1.23:1880",
+    ]
+    origenes.extend(
+        origen.strip()
+        for origen in os.getenv("PLACAS_CORS_ORIGENES", "").split(",")
+        if origen.strip()
+    )
+    return origenes
 
 
 app = FastAPI(title="Reconocimiento de placas", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_origenes_permitidos(),
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
 
 
 @app.get("/health")
@@ -359,17 +434,71 @@ def ver_salud(request: Request) -> dict:
         "modelo": "ok" if detector is not None else "no cargado",
         "ocr": motor,
         "mqtt": "conectado" if publicador_mqtt.esta_conectado() else "sin conexion",
+        "audio_servidor": audio_servidor_activado(),
         "camara_automatica": getattr(request.app.state, "estado_auto", {}),
     }
 
 
+@app.post("/modo-automatico")
+async def controlar_modo_automatico(request: Request, cuerpo: dict) -> dict:
+    """Activa o desactiva la captura automática sin reiniciar la API."""
+    activar = cuerpo.get("activar")
+    if not isinstance(activar, bool):
+        raise HTTPException(400, 'Envía {"activar": true} o {"activar": false}.')
+    if activar:
+        camara = str(cuerpo.get("camara_url") or os.getenv("PLACAS_CAMARA_URL", "")).strip()
+        if not camara:
+            raise HTTPException(400, "Falta camara_url para activar la captura automática.")
+        try:
+            url = validar_url_camara(camara)
+            intervalo = float(cuerpo.get("intervalo_s", intervalo_automatico_desde_entorno()))
+            if not isfinite(intervalo) or intervalo <= 0:
+                raise ValueError("intervalo_s debe ser mayor que cero.")
+            await iniciar_captura_automatica(request.app, url, intervalo)
+        except (RuntimeError, ValueError, TypeError) as error:
+            raise HTTPException(400, str(error)) from error
+    else:
+        await detener_captura_automatica(request.app)
+    return {
+        "configurada": request.app.state.estado_auto["configurada"],
+        "activo": request.app.state.estado_auto["activo"],
+    }
+
+
+@app.post("/audio-servidor")
+def controlar_audio_servidor(cuerpo: dict) -> dict:
+    """Activa o desactiva la voz del computador sin reiniciar la API."""
+    global AUDIO_SERVIDOR_ACTIVADO
+    activado = cuerpo.get("activado")
+    if not isinstance(activado, bool):
+        raise HTTPException(400, 'Envía {"activado": true} o {"activado": false}.')
+    with _LOCK_CONFIG_AUDIO:
+        AUDIO_SERVIDOR_ACTIVADO = activado
+    return {"audio_servidor": activado}
+
+
+def _cliente_es_local(host: str) -> bool:
+    # Solo redes locales: loopback, LAN privada o el rango CGNAT de Tailscale
+    # (100.64.0.0/10), que `is_private` no marca como privado en Python 3.12.
+    try:
+        direccion = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (
+        direccion.is_loopback
+        or direccion.is_private
+        or direccion in ipaddress.ip_network("100.64.0.0/10")
+    )
+
+
 @app.get("/evidencias/{carpeta}/{vista}", response_class=FileResponse)
 def ver_evidencia(request: Request, carpeta: str, vista: Literal["foto", "recorte"]) -> FileResponse:
-    # El navegador del mismo computador pide una de las dos vistas del panel.
+    # El panel pide una de las dos vistas; se sirve solo a clientes locales
+    # (el mismo computador, la LAN de casa o Tailscale desde el teléfono).
     # Se aceptan nombres de carpeta válidos y los archivos previstos dentro de ella.
     if (
         request.client is None
-        or request.client.host not in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+        or not _cliente_es_local(request.client.host)
         or not re.fullmatch(r"[A-Za-z0-9_-]{1,73}", carpeta)
     ):
         raise HTTPException(404, "Imagen no disponible.")
@@ -1350,13 +1479,12 @@ def _decir_en_hilo(mensaje: str) -> None:
 
 
 def hablar_en_servidor(mensaje: str | None) -> None:
-    # Altavoz del computador de la API, apagado por defecto: se activa con
-    # PLACAS_AUDIO_SERVIDOR=1. Se prefiere la voz neural de Piper
-    # (PLACAS_AUDIO_PIPER_MODELO) y, si no está, una variante femenina de
-    # espeak-ng. El panel también puede hablar el mismo texto con la voz del
-    # navegador; se usa uno u otro, no ambos a la vez. La síntesis y la
-    # reproducción corren en un hilo para no bloquear la captura.
-    if not mensaje or os.getenv("PLACAS_AUDIO_SERVIDOR", "0").strip().lower() not in {"1", "true", "si", "sí", "yes"}:
+    # Altavoz del computador de la API, activado por defecto. Se prefiere la
+    # voz neural de Piper (PLACAS_AUDIO_PIPER_MODELO) y, si no está, una
+    # variante femenina de espeak-ng. El panel puede activar o desactivar la
+    # voz del servidor con POST /audio-servidor; la voz del navegador es
+    # independiente. La síntesis corre en un hilo para no bloquear la captura.
+    if not mensaje or not audio_servidor_activado():
         return
     Thread(target=_decir_en_hilo, args=(mensaje,), daemon=True).start()
 

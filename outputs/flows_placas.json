@@ -1,190 +1,190 @@
 [
-  {
-    "id": "1c0727a3cdabf0a1",
-    "type": "tab",
-    "label": "Panel de placas",
-    "disabled": false,
-    "info": "Decisiones recientes del prototipo recibidas por MQTT."
-  },
-  {
-    "id": "1c0727a3cdabf0a3",
-    "type": "status",
-    "z": "1c0727a3cdabf0a1",
-    "name": "Conexión MQTT",
-    "scope": [
-      "1c0727a3cdabf0a2"
-    ],
-    "x": 150,
-    "y": 140,
-    "wires": [
-      [
-        "1c0727a3cdabf0a4"
-      ]
-    ]
-  },
-  {
-    "id": "1c0727a3cdabf0a4",
-    "type": "function",
-    "z": "1c0727a3cdabf0a1",
-    "name": "Actualizar últimas 20 capturas",
-    "func": "const panel = context.get('panel') || { conexion: 'conectando', capturas: [] };\n\nif (msg.status) {\n    // El nodo Status se limita al suscriptor MQTT de este panel.\n    const { fill, shape } = msg.status;\n    if (fill === 'green' && shape === 'dot') {\n        panel.conexion = 'conectado';\n    } else if (fill === 'yellow') {\n        panel.conexion = 'conectando';\n    } else {\n        panel.conexion = 'desconectado';\n    }\n} else {\n    const lectura = msg.payload;\n    const decisiones = ['REGISTRADA', 'NO REGISTRADA', 'NO CONCLUYENTE'];\n    if (!lectura || typeof lectura !== 'object' ||\n        typeof lectura.captura_id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(lectura.captura_id) ||\n        !decisiones.includes(lectura.decision)) {\n        node.warn('Evento MQTT con ID o decisión inválidos');\n        return null;\n    }\n\n    panel.conexion = 'conectado';\n    const simulada = typeof lectura.simulada === 'boolean' ? lectura.simulada : null;\n    const clave = `${lectura.captura_id}/${simulada}`;\n    if (panel.capturas.some(captura => captura.clave === clave)) {\n        return null;\n    }\n\n    const carpeta = lectura.evidencia?.carpeta;\n    const evidencia = !simulada && typeof carpeta === 'string' &&\n        /^[A-Za-z0-9_-]{1,73}$/.test(carpeta) && carpeta.startsWith(`${lectura.captura_id}-`)\n        ? carpeta : null;\n    const movimientoInfo = (() => { panel.movimientos = panel.movimientos || {}; const placaValida = typeof lectura.placa === 'string' && /^[A-Z]{3}[0-9]{2}[A-Z0-9]$/.test(lectura.placa.trim()); const hora = Number(new Intl.DateTimeFormat('en-US', { hour: 'numeric', hourCycle: 'h23', timeZone: 'America/Bogota' }).format(new Date())); const saludos = hora < 12 ? ['Buenos días', 'Buen día'] : hora < 19 ? ['Buenas tardes', 'Buenas tardes'] : ['Buenas noches', 'Buenas noches']; let movimiento = ['ingreso', 'salida'].includes(lectura.movimiento) ? lectura.movimiento : null; let mensajeAudio = typeof lectura.mensaje_audio === 'string' && lectura.mensaje_audio.trim() ? lectura.mensaje_audio.trim().slice(0, 220) : ''; if (lectura.decision === 'REGISTRADA' && placaValida) { const placa = lectura.placa.trim(); if (!movimiento) { movimiento = panel.movimientos[placa] === 'ingreso' ? 'salida' : 'ingreso'; } panel.movimientos[placa] = movimiento; if (!mensajeAudio) { mensajeAudio = movimiento === 'ingreso' ? `${saludos[0]}. Bienvenido. Ingreso registrado, placa ${placa.split('').join(' ')}.` : `Gracias por preferirnos. ${saludos[1]}.`; } } else if (!mensajeAudio && lectura.decision === 'NO REGISTRADA' && placaValida) { mensajeAudio = `Acceso denegado. La placa ${lectura.placa.trim().split('').join(' ')} no está registrada.`; } else if (!mensajeAudio && lectura.decision === 'NO CONCLUYENTE') { mensajeAudio = placaValida ? `Lectura no concluyente. No se pudo confirmar la placa ${lectura.placa.trim().split('').join(' ')}.` : 'Lectura no concluyente. No se identificó la placa.'; } return { movimiento, mensajeAudio: mensajeAudio || null }; })(); const captura = {\n        clave,\n        id: lectura.captura_id,\n        recibida: Date.now(),\n        placa: typeof lectura.placa === 'string' ? lectura.placa.trim().slice(0, 24) : '',\n        decision: lectura.decision,\n        motivo: typeof lectura.motivo === 'string' ? lectura.motivo.trim().slice(0, 400) : '',\n        simulada,\n        origen: typeof lectura.origen === 'string' && /^(automatico|manual)$/.test(lectura.origen) ? lectura.origen : null,\n        evidencia,\n        procesamiento: Number.isFinite(lectura.procesamiento_ms) && lectura.procesamiento_ms >= 0\n            ? lectura.procesamiento_ms : null,\n        confianzaOcr: Number.isFinite(lectura.confianza_ocr) && lectura.confianza_ocr >= 0 && lectura.confianza_ocr <= 1\n            ? lectura.confianza_ocr : null,\n        confianzaDetector: Number.isFinite(lectura.confianza_detector) && lectura.confianza_detector >= 0 && lectura.confianza_detector <= 1\n            ? lectura.confianza_detector : null,\n        ocr: ['fastplate', 'tesseract', 'tesseract+easyocr'].includes(lectura.ocr) ? lectura.ocr : null, movimiento: movimientoInfo.movimiento, mensajeAudio: movimientoInfo.mensajeAudio\n    };\n    panel.capturas = [captura, ...panel.capturas].slice(0, 20);\n}\n\ncontext.set('panel', panel);\nreturn { payload: panel };\n",
-    "outputs": 1,
-    "noerr": 0,
-    "initialize": "",
-    "finalize": "",
-    "libs": [],
-    "x": 445,
-    "y": 100,
-    "wires": [
-      [
-        "1c0727a3cdabf0a5"
-      ]
-    ]
-  },
-  {
-    "id": "1c0727a3cdabf0a5",
-    "type": "ui-template",
-    "z": "1c0727a3cdabf0a1",
-    "group": "1c0727a3cdabf0a8",
-    "page": "",
-    "ui": "",
-    "name": "Monitor de placas",
-    "order": 1,
-    "width": 0,
-    "height": 0,
-    "head": "",
-    "format": "<template>\n    <main class=\"placas-panel\">\n        <a class=\"placas-saltar\" href=\"#placas-historial-titulo\">Ir al historial de capturas</a>\n        <p class=\"placas-anuncio\" aria-live=\"polite\">{{ anuncio }}</p>\n\n        <header class=\"placas-top\">\n            <div class=\"placas-titulo\">\n                <h1>Monitor de placas</h1>\n                <p>ESP32-CAM · Lecturas recientes</p>\n            </div>\n            <p class=\"placas-conexion\" :data-estado=\"conexion\" role=\"status\">\n                <span class=\"placas-punto\" aria-hidden=\"true\"></span>{{ textoConexion }}\n            </p><button class=\"placas-audio-btn\" type=\"button\" :aria-pressed=\"audioActivado\" @click=\"alternarAudio\">{{ audioActivado ? 'Audio activado' : 'Activar audio' }}</button>\n        </header>\n\n        <section class=\"placas-seccion placas-ultima\" aria-labelledby=\"placas-ultima-titulo\">\n            <div class=\"placas-cabecera\">\n                <h2 id=\"placas-ultima-titulo\">Última lectura</h2>\n                <p v-if=\"ultima\" class=\"placas-hora\">\n                    <time :datetime=\"iso(ultima.recibida)\">{{ hora(ultima.recibida) }}</time>\n                    <span aria-hidden=\"true\"> · </span>{{ hace(ultima.recibida) }}\n                </p>\n            </div>\n\n            <div v-if=\"ultima\" class=\"placas-lectura\">\n                <p class=\"placas-matricula\" :data-sin-lectura=\"!ultima.placa || undefined\">{{ ultima.placa || 'Sin lectura' }}</p>\n                <div class=\"placas-resumen\">\n                    <p class=\"placas-decision-linea\">\n                        <span class=\"placas-decision\" :data-decision=\"ultima.decision\">{{ textoDecision }}</span>\n                        <span v-if=\"esTentativa\" class=\"placas-tentativa\">Lectura tentativa</span>\n                    </p>\n                    <p v-if=\"ultima.motivo\" class=\"placas-motivo\">{{ ultima.motivo }}</p>\n                    <dl class=\"placas-meta\">\n                        <div><dt>Origen</dt><dd>{{ origen(ultima) }}</dd></div><div v-if=\"ultima.movimiento\"><dt>Movimiento</dt><dd>{{ textoMovimiento(ultima.movimiento) }}</dd></div>\n                        <div v-if=\"ultima.ocr\"><dt>Motor OCR</dt><dd>{{ nombreOcr(ultima.ocr) }}</dd></div>\n                        <div v-if=\"ultima.confianzaOcr !== null && ultima.confianzaOcr !== undefined\"><dt>Confianza OCR</dt><dd>{{ porcentaje(ultima.confianzaOcr) }}</dd></div>\n                        <div v-if=\"ultima.confianzaDetector !== null && ultima.confianzaDetector !== undefined\"><dt>Detector YOLO</dt><dd>{{ porcentaje(ultima.confianzaDetector) }}</dd></div>\n                        <div><dt>Procesamiento API</dt><dd>{{ duracion(ultima.procesamiento) }}</dd></div>\n                        <div><dt>ID de captura</dt><dd class=\"placas-id\">{{ ultima.id }}</dd></div>\n                    </dl>\n                </div>\n            </div>\n            <div v-else class=\"placas-vacio\">\n                <p><strong>Sin lecturas todavía.</strong></p>\n                <p>Cuando la cámara lea una placa, aquí aparecerá su decisión y su evidencia.</p>\n            </div>\n        </section>\n\n        <section v-if=\"ultima && ultima.simulada === false\" class=\"placas-seccion\" aria-labelledby=\"placas-evidencia-titulo\">\n            <div class=\"placas-cabecera\">\n                <h2 id=\"placas-evidencia-titulo\">Evidencia de la última captura</h2>\n            </div>\n            <div class=\"placas-fotos-grid\">\n                <figure v-for=\"vista in vistas\" :key=\"`${ultima.evidencia}/${vista.tipo}`\">\n                    <div class=\"placas-pie-foto\">\n                        <figcaption>{{ vista.titulo }}</figcaption>\n                        <a v-if=\"ultima.evidencia && !fallos[vista.tipo]\" class=\"placas-abrir\"\n                            :href=\"urlEvidencia(vista.tipo)\" target=\"_blank\" rel=\"noopener\"\n                            :aria-label=\"`Abrir ${vista.titulo.toLowerCase()} en una pestaña nueva`\">Abrir <span aria-hidden=\"true\">↗</span></a>\n                    </div>\n                    <a v-if=\"ultima.evidencia && !fallos[vista.tipo]\" class=\"placas-imagen\" :data-vista=\"vista.tipo\"\n                        :href=\"urlEvidencia(vista.tipo)\" target=\"_blank\" rel=\"noopener\"\n                        :aria-label=\"`Abrir ${vista.titulo.toLowerCase()} en una pestaña nueva`\">\n                        <img :key=\"urlImagen(vista.tipo)\" :src=\"urlImagen(vista.tipo)\" :alt=\"vista.alt\"\n                            :width=\"vista.ancho\" :height=\"vista.alto\" :loading=\"vista.carga\"\n                            :fetchpriority=\"vista.prioridad\" decoding=\"async\"\n                            @error=\"manejarFallo(vista.tipo, $event)\">\n                    </a>\n                    <div v-else class=\"placas-imagen placas-imagen-vacia\" :data-vista=\"vista.tipo\">\n                        <div>\n                            <p>{{ vista.ausente }}</p>\n                            <button v-if=\"ultima.evidencia\" class=\"placas-recargar\" type=\"button\"\n                                @click=\"recargarImagen(vista.tipo)\">Volver a cargar</button>\n                        </div>\n                    </div>\n                </figure>\n            </div>\n        </section>\n\n        <section class=\"placas-seccion placas-historial\" aria-labelledby=\"placas-historial-titulo\">\n            <div class=\"placas-cabecera placas-cabecera-historial\">\n                <h2 id=\"placas-historial-titulo\" tabindex=\"-1\">Historial reciente</h2>\n                <span class=\"placas-conteo\">{{ capturas.length }} de 20</span>\n            </div>\n            <div v-if=\"capturas.length\" class=\"placas-tabla\" tabindex=\"0\" role=\"region\" aria-label=\"Capturas recientes, desplázate horizontalmente si hace falta\">\n                <table>\n                    <thead>\n                        <tr>\n                            <th scope=\"col\">Recepción</th>\n                            <th scope=\"col\">Matrícula</th>\n                            <th scope=\"col\">Decisión</th>\n                            <th scope=\"col\">Origen</th>\n                            <th scope=\"col\">Procesamiento API</th>\n                        </tr>\n                    </thead>\n                    <tbody>\n                        <tr v-for=\"captura in capturas\" :key=\"captura.clave\">\n                            <td class=\"placas-hora-tabla\"><time :datetime=\"iso(captura.recibida)\">{{ hora(captura.recibida) }}</time></td>\n                            <td>\n                                <span class=\"placas-matricula-tabla\">{{ captura.placa || 'Sin lectura' }}</span>\n                                <small class=\"placas-id-sub\">{{ captura.id }}<span v-if=\"captura.placa && captura.decision === 'NO CONCLUYENTE'\"> · tentativa</span></small>\n                            </td>\n                            <td><span class=\"placas-decision placas-decision-tabla\" :data-decision=\"captura.decision\">{{ decisionTexto(captura.decision) }}</span></td>\n                            <td class=\"placas-origen-tabla\">{{ origen(captura) }}</td>\n                            <td class=\"placas-proceso\">{{ duracion(captura.procesamiento) }}</td>\n                        </tr>\n                    </tbody>\n                </table>\n            </div>\n            <p v-else class=\"placas-vacio placas-vacio-historial\">Las decisiones recibidas aparecerán aquí.</p>\n        </section>\n    </main>\n</template>\n\n<script>\nexport default {\n    data() {\n        return {\n            fallos: {},\n            reintentos: {},\n            anuncio: '', audioActivado: false,\n            ahora: null,\n            temporizador: null,\n            fmtHora: new Intl.DateTimeFormat('es-CO', { day: '2-digit', month: '2-digit', hour: '2-digit',\n                minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'America/Bogota' }),\n            fmtNum: new Intl.NumberFormat('es-CO', { maximumFractionDigits: 1 }),\n            textosDecision: { REGISTRADA: 'Registrada', 'NO REGISTRADA': 'No registrada', 'NO CONCLUYENTE': 'No concluyente' },\n            vistas: [\n                { tipo: 'foto', titulo: 'Foto de la captura', ancho: 1280, alto: 720, carga: 'eager', prioridad: 'high',\n                    alt: 'Foto completa de la cámara, con los recuadros de detección cuando los hay',\n                    ausente: 'Foto no disponible para esta captura.' },\n                { tipo: 'recorte', titulo: 'Recorte de la placa', ancho: 800, alto: 450, carga: 'lazy', prioridad: 'low',\n                    alt: 'Región de la placa recortada por el detector',\n                    ausente: 'Recorte no disponible para esta captura.' }\n            ]\n        };\n    },\n    computed: {\n        capturas() { return this.msg?.payload?.capturas || [] },\n        ultima() { return this.capturas[0] },\n        conexion() { return this.msg?.payload?.conexion || 'conectando' },\n        textoConexion() {\n            return { conectado: 'MQTT conectado', conectando: 'MQTT conectando', desconectado: 'MQTT sin conexión' }[this.conexion];\n        },\n        textoDecision() { return this.ultima ? this.decisionTexto(this.ultima.decision) : '' },\n        esTentativa() { return Boolean(this.ultima?.placa && this.ultima.decision === 'NO CONCLUYENTE') }\n    },\n    watch: {\n        'ultima.evidencia'() {\n            this.fallos = {};\n            this.reintentos = {};\n        },\n        'ultima.clave'(clave, anterior) {\n            if (clave && clave !== anterior && this.ultima) {\n                this.anuncio = `Nueva lectura: ${this.ultima.placa || 'sin lectura'}, ${this.textoDecision.toLowerCase()}.`; this.hablar(this.ultima.mensajeAudio);\n            }\n        }\n    },\n    mounted() {\n        this.ahora = Date.now();\n        this.temporizador = setInterval(() => { this.ahora = Date.now(); }, 15000);\n        if ('speechSynthesis' in window) window.speechSynthesis.getVoices();\n    },\n    unmounted() {\n        if (this.temporizador) clearInterval(this.temporizador);\n    },\n    methods: {\n        urlEvidencia(tipo) {\n            return `http://127.0.0.1:8000/evidencias/${this.ultima.evidencia}/${tipo}`;\n        },\n        urlImagen(tipo) {\n            const url = this.urlEvidencia(tipo);\n            const intento = this.reintentos[tipo];\n            return intento ? url + '?intento=' + intento : url;\n        },\n        recargarImagen(tipo) {\n            this.reintentos[tipo] = (this.reintentos[tipo] || 0) + 1;\n            delete this.fallos[tipo];\n        },\n        manejarFallo(tipo, evento) {\n            const urlFallida = evento.currentTarget.src;\n            if (!this.ultima?.evidencia || urlFallida !== this.urlImagen(tipo)) return;\n\n            // Un fallo de una captura previa no debe ocultar la imagen actual.\n            if ((this.reintentos[tipo] || 0) < 2) {\n                setTimeout(() => {\n                    if (this.ultima?.evidencia && this.urlImagen(tipo) === urlFallida) {\n                        this.recargarImagen(tipo);\n                    }\n                }, 700);\n                return;\n            }\n            this.fallos[tipo] = true;\n        },\n        decisionTexto(decision) { return this.textosDecision[decision] || decision },\n        duracion(ms) {\n            return ms === null || ms === undefined ? '—' : `${this.fmtNum.format(ms)} ms`;\n        },\n        porcentaje(valor) {\n            return `${this.fmtNum.format(Math.round(valor * 1000) / 10)} %`;\n        },\n        hora(marca) { return this.fmtHora.format(marca) },\n        iso(marca) { return new Date(marca).toISOString() },\n        hace(marca) {\n            if (!this.ahora || !marca) return '';\n            const segundos = Math.max(0, Math.round((this.ahora - marca) / 1000));\n            if (segundos < 60) return `hace ${segundos} s`;\n            const minutos = Math.round(segundos / 60);\n            if (minutos < 60) return `hace ${minutos} min`;\n            return `hace ${Math.round(minutos / 60)} h`;\n        },\n        textoMovimiento(movimiento) { return { ingreso: 'Ingreso', salida: 'Salida' }[movimiento] || movimiento }, alternarAudio() { this.audioActivado = !this.audioActivado; if (this.audioActivado) { this.hablar('Audio activado.'); } else if ('speechSynthesis' in window) { window.speechSynthesis.cancel(); } }, elegirVoz() { const voces = ('speechSynthesis' in window ? window.speechSynthesis.getVoices() : []).filter(v => /^es(-|_)/i.test(v.lang)); if (!voces.length) return null; const femeninas = ['maria', 'maría', 'lucia', 'lucía', 'paulina', 'monica', 'mónica', 'angelica', 'angélica', 'francisca', 'ximena', 'isabela', 'conchita', 'paloma', 'elena', 'valentina', 'camila', 'sofia', 'sofía', 'female', 'femenina', 'mujer']; const masculinas = ['juan', 'pablo', 'diego', 'carlos', 'alejandro', 'andres', 'andrés', 'miguel', 'male', 'masculino', 'hombre']; const puntaje = v => { const nombre = (v.name || '').toLowerCase(); const lang = (v.lang || '').toLowerCase(); let puntos = 0; if (femeninas.some(x => nombre.includes(x))) puntos += 40; if (masculinas.some(x => nombre.includes(x))) puntos -= 25; if (/natural|neural|online|premium/.test(nombre)) puntos += 12; if (lang === 'es-co') puntos += 10; else if (lang.startsWith('es-419') || lang.startsWith('es-mx')) puntos += 7; else if (lang.startsWith('es-')) puntos += 3; if (v.localService === false) puntos += 4; return puntos; }; return voces.slice().sort((a, b) => puntaje(b) - puntaje(a))[0] || null; }, hablar(texto) { if (!this.audioActivado || !texto || !('speechSynthesis' in window)) return; const voz = this.elegirVoz(); const mensaje = new SpeechSynthesisUtterance(texto); mensaje.lang = voz ? voz.lang : 'es-CO'; if (voz) mensaje.voice = voz; mensaje.rate = 0.98; mensaje.pitch = 1; window.speechSynthesis.cancel(); window.speechSynthesis.speak(mensaje); }, nombreOcr(motor) {\n            return { fastplate: 'FastPlate', tesseract: 'Tesseract', 'tesseract+easyocr': 'Tesseract + EasyOCR' }[motor] || motor;\n        },\n        origen(captura) {\n            if (captura.simulada) return 'Simulada';\n            if (captura.origen === 'automatico') return 'Automática';\n            if (captura.origen === 'manual') return 'Manual';\n            return 'Origen sin indicar';\n        }\n    }\n}\n</script>\n\n<style>\n.placas-panel {\n    --tx: #171717; --tx2: #525252; --tx3: #737373;\n    --line: #e4e4e4; --line2: #c9c9c9; --bg2: #fafafa;\n    --ok: #15803d; --bad: #b91c1c; --warn: #b45309; --focus: #166534;\n    position: relative;\n    width: 100%; min-width: 0; max-width: 1060px;\n    margin: 0 auto;\n    padding: 22px clamp(16px, 3vw, 34px) 36px;\n    color: var(--tx); background: transparent;\n    color-scheme: light;\n    font-family: system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif;\n    font-size: 15px; line-height: 1.45;\n    -webkit-tap-highlight-color: transparent;\n}\n.placas-panel a, .placas-panel button { touch-action: manipulation; }\n.placas-panel a:focus-visible, .placas-panel button:focus-visible,\n.placas-panel .placas-saltar:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }\n.placas-panel .placas-tabla:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }\n\n.placas-panel .placas-saltar, .placas-panel .placas-anuncio {\n    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;\n    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;\n}\n.placas-panel .placas-saltar:focus {\n    position: static; width: auto; height: auto; margin: 0 0 12px; clip: auto;\n    display: inline-block; padding: 6px 10px; border: 1px solid var(--line2);\n    border-radius: 6px; background: #fff; color: var(--tx); font-size: 13px;\n}\n\n.placas-panel .placas-top {\n    display: flex; align-items: flex-start; justify-content: space-between;\n    flex-wrap: wrap; gap: 10px 18px; padding-bottom: 16px;\n}\n.placas-panel h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -.01em; text-wrap: balance; }\n.placas-panel .placas-titulo p { margin: 2px 0 0; font-size: 13px; color: var(--tx2); }\n.placas-panel .placas-conexion {\n    display: inline-flex; align-items: center; gap: 8px; margin: 2px 0 0;\n    padding: 5px 11px; border: 1px solid var(--line2); border-radius: 999px;\n    background: #fff; font-size: 13px; font-weight: 600; color: var(--warn);\n}\n.placas-panel .placas-audio-btn { padding: 6px 12px; border: 1px solid var(--line2); border-radius: 999px; background: #fff; color: var(--tx); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; } .placas-panel .placas-audio-btn:hover { background: var(--bg2); } .placas-panel .placas-audio-btn[aria-pressed=true] { border-color: var(--ok); color: var(--ok); } .placas-panel .placas-conexion .placas-punto { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }\n.placas-panel .placas-conexion[data-estado=\"conectado\"] { color: var(--ok); }\n.placas-panel .placas-conexion[data-estado=\"desconectado\"] { color: var(--bad); }\n\n.placas-panel .placas-seccion {\n    margin-top: 16px; padding: 18px 20px;\n    border: 1px solid var(--line); border-radius: 10px; background: #fff;\n}\n.placas-panel .placas-historial { padding-left: 0; padding-right: 0; overflow: hidden; }\n.placas-panel .placas-cabecera {\n    display: flex; align-items: baseline; justify-content: space-between;\n    flex-wrap: wrap; gap: 6px 16px;\n}\n.placas-panel .placas-cabecera-historial { padding: 0 20px 12px; }\n.placas-panel h2 {\n    margin: 0; font-size: 12px; font-weight: 650; letter-spacing: .09em;\n    text-transform: uppercase; color: var(--tx3); text-wrap: balance;\n}\n.placas-panel h2:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }\n.placas-panel .placas-hora, .placas-panel .placas-conteo {\n    margin: 0; font-size: 13px; color: var(--tx2); font-variant-numeric: tabular-nums;\n}\n.placas-panel .placas-hora time { color: var(--tx); font-weight: 600; }\n\n.placas-panel .placas-lectura {\n    display: grid; grid-template-columns: minmax(230px, .85fr) minmax(0, 1.15fr);\n    gap: 14px 34px; align-items: start; margin-top: 14px;\n}\n.placas-panel .placas-matricula {\n    margin: 0; overflow-wrap: anywhere;\n    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n    font-size: clamp(32px, 6vw, 52px); font-weight: 650; line-height: 1.06;\n    letter-spacing: .01em; font-variant-numeric: tabular-nums;\n}\n.placas-panel .placas-matricula[data-sin-lectura] {\n    font-family: inherit; font-size: 24px; font-weight: 600; color: var(--tx2); line-height: 1.3;\n}\n.placas-panel .placas-decision-linea { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; margin: 4px 0 0; }\n.placas-panel .placas-tentativa { font-size: 13px; font-weight: 500; color: var(--warn); }\n.placas-panel .placas-motivo { margin: 8px 0 0; font-size: 14px; color: var(--tx2); overflow-wrap: anywhere; }\n\n.placas-panel .placas-decision {\n    display: inline-flex; align-items: center; gap: 7px;\n    font-size: 15px; font-weight: 650; color: var(--tx3);\n}\n.placas-panel .placas-decision::before { content: \"\"; width: 9px; height: 9px; border-radius: 2px; background: currentColor; flex: none; }\n.placas-panel .placas-decision[data-decision=\"REGISTRADA\"] { color: var(--ok); }\n.placas-panel .placas-decision[data-decision=\"NO REGISTRADA\"] { color: var(--bad); }\n.placas-panel .placas-decision[data-decision=\"NO CONCLUYENTE\"] { color: var(--warn); }\n.placas-panel .placas-decision-tabla { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; white-space: nowrap; }\n\n.placas-panel .placas-meta {\n    display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));\n    gap: 14px 20px; margin: 18px 0 0; padding-top: 16px; border-top: 1px solid var(--line);\n}\n.placas-panel .placas-meta dt { font-size: 11px; font-weight: 650; letter-spacing: .07em; text-transform: uppercase; color: var(--tx3); }\n.placas-panel .placas-meta dd { margin: 3px 0 0; font-size: 14px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }\n.placas-panel .placas-id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }\n\n.placas-panel .placas-vacio { margin-top: 14px; padding: 16px; border: 1px dashed var(--line2); border-radius: 8px; color: var(--tx2); }\n.placas-panel .placas-vacio p { margin: 0; }\n.placas-panel .placas-vacio p + p { margin-top: 4px; }\n.placas-panel .placas-vacio strong { color: var(--tx); }\n.placas-panel .placas-vacio-historial { margin: 0 20px 16px; }\n\n.placas-panel .placas-fotos-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-top: 14px; }\n.placas-panel figure { min-width: 0; margin: 0; }\n.placas-panel .placas-pie-foto { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 8px; }\n.placas-panel figcaption { font-size: 13px; font-weight: 600; }\n.placas-panel .placas-abrir { font-size: 13px; color: var(--tx2); text-decoration: none; white-space: nowrap; }\n.placas-panel .placas-abrir:hover { color: var(--tx); text-decoration: underline; }\n.placas-panel .placas-imagen {\n    display: block; width: 100%; aspect-ratio: 16 / 10; overflow: hidden;\n    border: 1px solid var(--line); border-radius: 8px; background: #f4f4f4;\n}\n.placas-panel .placas-imagen:hover { border-color: var(--line2); }\n.placas-panel .placas-imagen[data-vista=\"recorte\"] { aspect-ratio: 3 / 1; }\n.placas-panel .placas-imagen img { display: block; width: 100%; height: 100%; object-fit: contain; }\n.placas-panel .placas-imagen-vacia { display: grid; place-items: center; padding: 14px; text-align: center; font-size: 13px; color: var(--tx2); }\n.placas-panel .placas-imagen-vacia p { margin: 0; }\n.placas-panel .placas-recargar {\n    margin-top: 10px; padding: 5px 11px; border: 1px solid var(--line2); border-radius: 6px;\n    background: #fff; color: var(--tx); font: inherit; font-size: 13px; cursor: pointer;\n}\n.placas-panel .placas-recargar:hover { background: var(--bg2); }\n\n.placas-panel .placas-tabla { overflow-x: auto; contain: inline-size; }\n.placas-panel table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; }\n.placas-panel th {\n    padding: 8px 20px; border-top: 1px solid var(--line); background: var(--bg2);\n    font-size: 11px; font-weight: 650; letter-spacing: .07em; text-transform: uppercase;\n    color: var(--tx3); white-space: nowrap;\n}\n.placas-panel td { padding: 11px 20px; border-top: 1px solid var(--line); vertical-align: top; }\n.placas-panel tbody tr { content-visibility: auto; contain-intrinsic-size: auto 54px; transition: background-color .12s ease; }\n.placas-panel tbody tr:hover { background: var(--bg2); }\n.placas-panel .placas-hora-tabla, .placas-panel .placas-proceso { white-space: nowrap; font-variant-numeric: tabular-nums; }\n.placas-panel .placas-matricula-tabla {\n    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n    font-size: 15px; font-weight: 650; overflow-wrap: anywhere;\n}\n.placas-panel .placas-id-sub { display: block; margin-top: 2px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: var(--tx3); overflow-wrap: anywhere; }\n.placas-panel .placas-origen-tabla { color: var(--tx2); white-space: nowrap; }\n\n@media (max-width: 720px) {\n    .placas-panel .placas-lectura { grid-template-columns: minmax(0, 1fr); }\n    .placas-panel .placas-fotos-grid { grid-template-columns: minmax(0, 1fr); }\n    .placas-panel table { min-width: 620px; }\n    .placas-panel .placas-seccion { padding: 16px; }\n    .placas-panel .placas-cabecera-historial { padding-left: 16px; padding-right: 16px; }\n    .placas-panel th, .placas-panel td { padding-left: 16px; padding-right: 16px; }\n}\n@media (prefers-reduced-motion: reduce) {\n    .placas-panel *, .placas-panel *::before, .placas-panel *::after {\n        animation: none !important; transition: none !important;\n    }\n}\n</style>\n",
-    "storeOutMessages": true,
-    "passthru": false,
-    "resendOnRefresh": true,
-    "templateScope": "local",
-    "className": "",
-    "x": 710,
-    "y": 100,
-    "wires": [
-      []
-    ]
-  },
-  {
-    "id": "1c0727a3cdabf0a6",
-    "type": "ui-base",
-    "name": "Monitoreo de placas",
-    "path": "/dashboard",
-    "appIcon": "",
-    "includeClientData": false,
-    "acceptsClientConfig": [],
-    "showPathInSidebar": false,
-    "headerContent": "none",
-    "navigationStyle": "none",
-    "titleBarStyle": "hidden",
-    "showReconnectNotification": true,
-    "notificationDisplayTime": 3,
-    "showDisconnectNotification": true
-  },
-  {
-    "id": "1c0727a3cdabf0a7",
-    "type": "ui-page",
-    "name": "Monitor de placas",
-    "ui": "1c0727a3cdabf0a6",
-    "path": "/placas",
-    "icon": "car",
-    "layout": "grid",
-    "theme": "1c0727a3cdabf0a9",
-    "breakpoints": [
-      {
-        "name": "Default",
-        "px": "0",
-        "cols": "3"
-      },
-      {
-        "name": "Tablet",
-        "px": "576",
-        "cols": "6"
-      },
-      {
-        "name": "Small Desktop",
-        "px": "768",
-        "cols": "9"
-      },
-      {
-        "name": "Desktop",
-        "px": "1024",
-        "cols": "12"
-      }
-    ],
-    "order": 1,
-    "className": "",
-    "visible": true,
-    "disabled": false
-  },
-  {
-    "id": "1c0727a3cdabf0a8",
-    "type": "ui-group",
-    "name": "Lecturas",
-    "page": "1c0727a3cdabf0a7",
-    "width": 12,
-    "height": 1,
-    "order": 1,
-    "showTitle": false,
-    "className": "",
-    "visible": true,
-    "disabled": false,
-    "groupType": "default"
-  },
-  {
-    "id": "1c0727a3cdabf0a9",
-    "type": "ui-theme",
-    "name": "Placas",
-    "colors": {
-      "surface": "#f7f7f7",
-      "primary": "#166534",
-      "bgPage": "#f7f7f7",
-      "groupBg": "#f7f7f7",
-      "groupOutline": "#f7f7f7"
+    {
+        "id": "1c0727a3cdabf0a1",
+        "type": "tab",
+        "label": "Panel de placas",
+        "disabled": false,
+        "info": "Decisiones recientes del prototipo recibidas por MQTT."
     },
-    "sizes": {
-      "pagePadding": "0px",
-      "groupGap": "0px",
-      "groupBorderRadius": "0px",
-      "widgetGap": "0px",
-      "density": "default"
+    {
+        "id": "1c0727a3cdabf0a3",
+        "type": "status",
+        "z": "1c0727a3cdabf0a1",
+        "name": "Conexión MQTT",
+        "scope": [
+            "1c0727a3cdabf0a2"
+        ],
+        "x": 150,
+        "y": 140,
+        "wires": [
+            [
+                "1c0727a3cdabf0a4"
+            ]
+        ]
+    },
+    {
+        "id": "1c0727a3cdabf0a4",
+        "type": "function",
+        "z": "1c0727a3cdabf0a1",
+        "name": "Actualizar últimas 20 capturas",
+        "func": "const panel = context.get('panel') || { conexion: 'conectando', capturas: [] };\n\nif (msg.status) {\n    // El nodo Status se limita al suscriptor MQTT de este panel.\n    const { fill, shape } = msg.status;\n    if (fill === 'green' && shape === 'dot') {\n        panel.conexion = 'conectado';\n    } else if (fill === 'yellow') {\n        panel.conexion = 'conectando';\n    } else {\n        panel.conexion = 'desconectado';\n    }\n} else {\n    const lectura = msg.payload;\n    const decisiones = ['REGISTRADA', 'NO REGISTRADA', 'NO CONCLUYENTE'];\n    if (!lectura || typeof lectura !== 'object' ||\n        typeof lectura.captura_id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(lectura.captura_id) ||\n        !decisiones.includes(lectura.decision)) {\n        node.warn('Evento MQTT con ID o decisión inválidos');\n        return null;\n    }\n\n    panel.conexion = 'conectado';\n    const simulada = typeof lectura.simulada === 'boolean' ? lectura.simulada : null;\n    const clave = `${lectura.captura_id}/${simulada}`;\n    if (panel.capturas.some(captura => captura.clave === clave)) {\n        return null;\n    }\n\n    const carpeta = lectura.evidencia?.carpeta;\n    const evidencia = !simulada && typeof carpeta === 'string' &&\n        /^[A-Za-z0-9_-]{1,73}$/.test(carpeta) && carpeta.startsWith(`${lectura.captura_id}-`)\n        ? carpeta : null;\n    const movimientoInfo = (() => { panel.movimientos = panel.movimientos || {}; const placaValida = typeof lectura.placa === 'string' && /^[A-Z]{3}[0-9]{2}[A-Z0-9]$/.test(lectura.placa.trim()); const hora = Number(new Intl.DateTimeFormat('en-US', { hour: 'numeric', hourCycle: 'h23', timeZone: 'America/Bogota' }).format(new Date())); const saludos = hora < 12 ? ['Buenos días', 'Buen día'] : hora < 19 ? ['Buenas tardes', 'Buenas tardes'] : ['Buenas noches', 'Buenas noches']; let movimiento = ['ingreso', 'salida'].includes(lectura.movimiento) ? lectura.movimiento : null; let mensajeAudio = typeof lectura.mensaje_audio === 'string' && lectura.mensaje_audio.trim() ? lectura.mensaje_audio.trim().slice(0, 220) : ''; if (lectura.decision === 'REGISTRADA' && placaValida) { const placa = lectura.placa.trim(); if (!movimiento) { movimiento = panel.movimientos[placa] === 'ingreso' ? 'salida' : 'ingreso'; } panel.movimientos[placa] = movimiento; if (!mensajeAudio) { mensajeAudio = movimiento === 'ingreso' ? `${saludos[0]}. Bienvenido. Ingreso registrado, placa ${placa.split('').join(' ')}.` : `Gracias por preferirnos. ${saludos[1]}.`; } } else if (!mensajeAudio && lectura.decision === 'NO REGISTRADA' && placaValida) { mensajeAudio = `Acceso denegado. La placa ${lectura.placa.trim().split('').join(' ')} no está registrada.`; } else if (!mensajeAudio && lectura.decision === 'NO CONCLUYENTE') { mensajeAudio = placaValida ? `Lectura no concluyente. No se pudo confirmar la placa ${lectura.placa.trim().split('').join(' ')}.` : 'Lectura no concluyente. No se identificó la placa.'; } return { movimiento, mensajeAudio: mensajeAudio || null }; })(); const captura = {\n        clave,\n        id: lectura.captura_id,\n        recibida: Date.now(),\n        placa: typeof lectura.placa === 'string' ? lectura.placa.trim().slice(0, 24) : '',\n        decision: lectura.decision,\n        motivo: typeof lectura.motivo === 'string' ? lectura.motivo.trim().slice(0, 400) : '',\n        simulada,\n        origen: typeof lectura.origen === 'string' && /^(automatico|manual)$/.test(lectura.origen) ? lectura.origen : null,\n        evidencia,\n        procesamiento: Number.isFinite(lectura.procesamiento_ms) && lectura.procesamiento_ms >= 0\n            ? lectura.procesamiento_ms : null,\n        confianzaOcr: Number.isFinite(lectura.confianza_ocr) && lectura.confianza_ocr >= 0 && lectura.confianza_ocr <= 1\n            ? lectura.confianza_ocr : null,\n        confianzaDetector: Number.isFinite(lectura.confianza_detector) && lectura.confianza_detector >= 0 && lectura.confianza_detector <= 1\n            ? lectura.confianza_detector : null,\n        ocr: ['fastplate', 'tesseract', 'tesseract+easyocr'].includes(lectura.ocr) ? lectura.ocr : null, movimiento: movimientoInfo.movimiento, mensajeAudio: movimientoInfo.mensajeAudio\n    };\n    panel.capturas = [captura, ...panel.capturas].slice(0, 20);\n}\n\ncontext.set('panel', panel);\nreturn { payload: panel };\n",
+        "outputs": 1,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 445,
+        "y": 100,
+        "wires": [
+            [
+                "1c0727a3cdabf0a5"
+            ]
+        ]
+    },
+    {
+        "id": "1c0727a3cdabf0a5",
+        "type": "ui-template",
+        "z": "1c0727a3cdabf0a1",
+        "group": "1c0727a3cdabf0a8",
+        "page": "",
+        "ui": "",
+        "name": "Monitor de placas",
+        "order": 1,
+        "width": 0,
+        "height": 0,
+        "head": "",
+        "format": "<template>\n    <main class=\"placas-panel\">\n        <a class=\"placas-saltar\" href=\"#placas-historial-titulo\">Ir al historial de capturas</a>\n        <p class=\"placas-anuncio\" aria-live=\"polite\">{{ anuncio }}</p>\n\n        <header class=\"placas-top\">\n            <div class=\"placas-titulo\">\n                <h1>Monitor de placas</h1>\n                <p>ESP32-CAM · Lecturas recientes</p>\n            </div>\n            <p class=\"placas-conexion\" :data-estado=\"conexion\" role=\"status\">\n                <span class=\"placas-punto\" aria-hidden=\"true\"></span>{{ textoConexion }}\n            </p>\n            <div class=\"placas-controles\" role=\"group\" aria-label=\"Controles del monitor\">\n                <button class=\"placas-control-btn\" type=\"button\" :aria-pressed=\"autoActiva\" :disabled=\"controlOcupado\" @click=\"alternarAuto\">{{ textoAuto }}</button>\n                <button class=\"placas-control-btn\" type=\"button\" :aria-pressed=\"audioServidor\" :disabled=\"controlOcupado\" @click=\"alternarAudioServidor\">{{ textoAudioServidor }}</button>\n                <button class=\"placas-control-btn\" type=\"button\" :aria-pressed=\"audioActivado\" @click=\"alternarAudio\">{{ audioActivado ? 'Voz navegador activada' : 'Voz navegador' }}</button>\n            </div>\n        </header>\n\n        <section class=\"placas-seccion placas-ultima\" aria-labelledby=\"placas-ultima-titulo\">\n            <div class=\"placas-cabecera\">\n                <h2 id=\"placas-ultima-titulo\">Última lectura</h2>\n                <p v-if=\"ultima\" class=\"placas-hora\">\n                    <time :datetime=\"iso(ultima.recibida)\">{{ hora(ultima.recibida) }}</time>\n                    <span aria-hidden=\"true\"> · </span>{{ hace(ultima.recibida) }}\n                </p>\n            </div>\n\n            <div v-if=\"ultima\" class=\"placas-lectura\">\n                <p class=\"placas-matricula\" :data-sin-lectura=\"!ultima.placa || undefined\">{{ ultima.placa || 'Sin lectura' }}</p>\n                <div class=\"placas-resumen\">\n                    <p class=\"placas-decision-linea\">\n                        <span class=\"placas-decision\" :data-decision=\"ultima.decision\">{{ textoDecision }}</span>\n                        <span v-if=\"esTentativa\" class=\"placas-tentativa\">Lectura tentativa</span>\n                    </p>\n                    <p v-if=\"ultima.motivo\" class=\"placas-motivo\">{{ ultima.motivo }}</p>\n                    <dl class=\"placas-meta\">\n                        <div><dt>Origen</dt><dd>{{ origen(ultima) }}</dd></div><div v-if=\"ultima.movimiento\"><dt>Movimiento</dt><dd>{{ textoMovimiento(ultima.movimiento) }}</dd></div>\n                        <div v-if=\"ultima.ocr\"><dt>Motor OCR</dt><dd>{{ nombreOcr(ultima.ocr) }}</dd></div>\n                        <div v-if=\"ultima.confianzaOcr !== null && ultima.confianzaOcr !== undefined\"><dt>Confianza OCR</dt><dd>{{ porcentaje(ultima.confianzaOcr) }}</dd></div>\n                        <div v-if=\"ultima.confianzaDetector !== null && ultima.confianzaDetector !== undefined\"><dt>Detector YOLO</dt><dd>{{ porcentaje(ultima.confianzaDetector) }}</dd></div>\n                        <div><dt>Procesamiento API</dt><dd>{{ duracion(ultima.procesamiento) }}</dd></div>\n                        <div><dt>ID de captura</dt><dd class=\"placas-id\">{{ ultima.id }}</dd></div>\n                    </dl>\n                </div>\n            </div>\n            <div v-else class=\"placas-vacio\">\n                <p><strong>Sin lecturas todavía.</strong></p>\n                <p>Cuando la cámara lea una placa, aquí aparecerá su decisión y su evidencia.</p>\n            </div>\n        </section>\n\n        <section v-if=\"ultima && ultima.simulada === false\" class=\"placas-seccion\" aria-labelledby=\"placas-evidencia-titulo\">\n            <div class=\"placas-cabecera\">\n                <h2 id=\"placas-evidencia-titulo\">Evidencia de la última captura</h2>\n            </div>\n            <div class=\"placas-fotos-grid\">\n                <figure v-for=\"vista in vistas\" :key=\"`${ultima.evidencia}/${vista.tipo}`\">\n                    <div class=\"placas-pie-foto\">\n                        <figcaption>{{ vista.titulo }}</figcaption>\n                        <a v-if=\"ultima.evidencia && !fallos[vista.tipo]\" class=\"placas-abrir\"\n                            :href=\"urlEvidencia(vista.tipo)\" target=\"_blank\" rel=\"noopener\"\n                            :aria-label=\"`Abrir ${vista.titulo.toLowerCase()} en una pestaña nueva`\">Abrir <span aria-hidden=\"true\">↗</span></a>\n                    </div>\n                    <a v-if=\"ultima.evidencia && !fallos[vista.tipo]\" class=\"placas-imagen\" :data-vista=\"vista.tipo\"\n                        :href=\"urlEvidencia(vista.tipo)\" target=\"_blank\" rel=\"noopener\"\n                        :aria-label=\"`Abrir ${vista.titulo.toLowerCase()} en una pestaña nueva`\">\n                        <img :key=\"urlImagen(vista.tipo)\" :src=\"urlImagen(vista.tipo)\" :alt=\"vista.alt\"\n                            :width=\"vista.ancho\" :height=\"vista.alto\" :loading=\"vista.carga\"\n                            :fetchpriority=\"vista.prioridad\" decoding=\"async\"\n                            @error=\"manejarFallo(vista.tipo, $event)\">\n                    </a>\n                    <div v-else class=\"placas-imagen placas-imagen-vacia\" :data-vista=\"vista.tipo\">\n                        <div>\n                            <p>{{ vista.ausente }}</p>\n                            <button v-if=\"ultima.evidencia\" class=\"placas-recargar\" type=\"button\"\n                                @click=\"recargarImagen(vista.tipo)\">Volver a cargar</button>\n                        </div>\n                    </div>\n                </figure>\n            </div>\n        </section>\n\n        <section class=\"placas-seccion placas-historial\" aria-labelledby=\"placas-historial-titulo\">\n            <div class=\"placas-cabecera placas-cabecera-historial\">\n                <h2 id=\"placas-historial-titulo\" tabindex=\"-1\">Historial reciente</h2>\n                <span class=\"placas-conteo\">{{ capturas.length }} de 20</span>\n            </div>\n            <div v-if=\"capturas.length\" class=\"placas-tabla\" tabindex=\"0\" role=\"region\" aria-label=\"Capturas recientes, desplázate horizontalmente si hace falta\">\n                <table>\n                    <thead>\n                        <tr>\n                            <th scope=\"col\">Recepción</th>\n                            <th scope=\"col\">Matrícula</th>\n                            <th scope=\"col\">Decisión</th>\n                            <th scope=\"col\">Origen</th>\n                            <th scope=\"col\">Procesamiento API</th>\n                        </tr>\n                    </thead>\n                    <tbody>\n                        <tr v-for=\"captura in capturas\" :key=\"captura.clave\">\n                            <td class=\"placas-hora-tabla\"><time :datetime=\"iso(captura.recibida)\">{{ hora(captura.recibida) }}</time></td>\n                            <td>\n                                <span class=\"placas-matricula-tabla\">{{ captura.placa || 'Sin lectura' }}</span>\n                                <small class=\"placas-id-sub\">{{ captura.id }}<span v-if=\"captura.placa && captura.decision === 'NO CONCLUYENTE'\"> · tentativa</span></small>\n                            </td>\n                            <td><span class=\"placas-decision placas-decision-tabla\" :data-decision=\"captura.decision\">{{ decisionTexto(captura.decision) }}</span></td>\n                            <td class=\"placas-origen-tabla\">{{ origen(captura) }}</td>\n                            <td class=\"placas-proceso\">{{ duracion(captura.procesamiento) }}</td>\n                        </tr>\n                    </tbody>\n                </table>\n            </div>\n            <p v-else class=\"placas-vacio placas-vacio-historial\">Las decisiones recibidas aparecerán aquí.</p>\n        </section>\n    </main>\n</template>\n\n<script>\nexport default {\n    data() {\n        return {\n            fallos: {},\n            reintentos: {},\n            anuncio: '', audioActivado: false,\n            autoActiva: false, audioServidor: true, controlOcupado: false,\n            apiBase: (typeof window !== 'undefined' && window.location.hostname) ? 'http://' + window.location.hostname + ':8000' : 'http://127.0.0.1:8000',\n            ahora: null,\n            temporizador: null,\n            fmtHora: new Intl.DateTimeFormat('es-CO', { day: '2-digit', month: '2-digit', hour: '2-digit',\n                minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'America/Bogota' }),\n            fmtNum: new Intl.NumberFormat('es-CO', { maximumFractionDigits: 1 }),\n            textosDecision: { REGISTRADA: 'Registrada', 'NO REGISTRADA': 'No registrada', 'NO CONCLUYENTE': 'No concluyente' },\n            vistas: [\n                { tipo: 'foto', titulo: 'Foto de la captura', ancho: 1280, alto: 720, carga: 'eager', prioridad: 'high',\n                    alt: 'Foto completa de la cámara, con los recuadros de detección cuando los hay',\n                    ausente: 'Foto no disponible para esta captura.' },\n                { tipo: 'recorte', titulo: 'Recorte de la placa', ancho: 800, alto: 450, carga: 'lazy', prioridad: 'low',\n                    alt: 'Región de la placa recortada por el detector',\n                    ausente: 'Recorte no disponible para esta captura.' }\n            ]\n        };\n    },\n    computed: {\n        capturas() { return this.msg?.payload?.capturas || [] },\n        ultima() { return this.capturas[0] },\n        conexion() { return this.msg?.payload?.conexion || 'conectando' },\n        textoConexion() {\n            return { conectado: 'MQTT conectado', conectando: 'MQTT conectando', desconectado: 'MQTT sin conexión' }[this.conexion];\n        },\n        textoDecision() { return this.ultima ? this.decisionTexto(this.ultima.decision) : '' },\n        textoAuto() { return this.autoActiva ? 'Detener automática' : 'Iniciar automática' },\n        textoAudioServidor() { return this.audioServidor ? 'Audio servidor: activado' : 'Audio servidor: desactivado' },\n        esTentativa() { return Boolean(this.ultima?.placa && this.ultima.decision === 'NO CONCLUYENTE') }\n    },\n    watch: {\n        'ultima.evidencia'() {\n            this.fallos = {};\n            this.reintentos = {};\n        },\n        'ultima.clave'(clave, anterior) {\n            if (clave && clave !== anterior && this.ultima) {\n                this.anuncio = `Nueva lectura: ${this.ultima.placa || 'sin lectura'}, ${this.textoDecision.toLowerCase()}.`; this.hablar(this.ultima.mensajeAudio);\n            }\n        }\n    },\n    mounted() {\n        this.ahora = Date.now();\n        this.temporizador = setInterval(() => { this.ahora = Date.now(); this.cargarEstado(); }, 15000);\n        this.cargarEstado();\n        if ('speechSynthesis' in window) window.speechSynthesis.getVoices();\n    },\n    unmounted() {\n        if (this.temporizador) clearInterval(this.temporizador);\n    },\n    methods: {\n        async cargarEstado() {\n            try {\n                const respuesta = await fetch(`${this.apiBase}/health`, { cache: 'no-store' });\n                if (!respuesta.ok) return;\n                const estado = await respuesta.json();\n                this.autoActiva = Boolean(estado.camara_automatica?.activo);\n                this.audioServidor = estado.audio_servidor !== false;\n            } catch (error) {\n                // Con la API apagada se conserva el último estado conocido.\n            }\n        },\n        async alternarAuto() {\n            this.controlOcupado = true;\n            try {\n                const respuesta = await fetch(`${this.apiBase}/modo-automatico`, {\n                    method: 'POST',\n                    headers: { 'Content-Type': 'application/json' },\n                    body: JSON.stringify({ activar: !this.autoActiva })\n                });\n                if (!respuesta.ok) throw new Error((await respuesta.text()).slice(0, 160));\n                await this.cargarEstado();\n                this.anuncio = this.autoActiva ? 'Captura automática activada.' : 'Captura automática desactivada.';\n            } catch (error) {\n                this.anuncio = 'No se pudo cambiar la captura automática: ' + (error.message || 'error');\n            } finally {\n                this.controlOcupado = false;\n            }\n        },\n        async alternarAudioServidor() {\n            this.controlOcupado = true;\n            try {\n                const respuesta = await fetch(`${this.apiBase}/audio-servidor`, {\n                    method: 'POST',\n                    headers: { 'Content-Type': 'application/json' },\n                    body: JSON.stringify({ activado: !this.audioServidor })\n                });\n                if (!respuesta.ok) throw new Error((await respuesta.text()).slice(0, 160));\n                await this.cargarEstado();\n                this.anuncio = this.audioServidor ? 'Audio del servidor activado.' : 'Audio del servidor desactivado.';\n            } catch (error) {\n                this.anuncio = 'No se pudo cambiar el audio: ' + (error.message || 'error');\n            } finally {\n                this.controlOcupado = false;\n            }\n        },\n        urlEvidencia(tipo) {\n            return `${this.apiBase}/evidencias/${this.ultima.evidencia}/${tipo}`;\n        },\n        urlImagen(tipo) {\n            const url = this.urlEvidencia(tipo);\n            const intento = this.reintentos[tipo];\n            return intento ? url + '?intento=' + intento : url;\n        },\n        recargarImagen(tipo) {\n            this.reintentos[tipo] = (this.reintentos[tipo] || 0) + 1;\n            delete this.fallos[tipo];\n        },\n        manejarFallo(tipo, evento) {\n            const urlFallida = evento.currentTarget.src;\n            if (!this.ultima?.evidencia || urlFallida !== this.urlImagen(tipo)) return;\n\n            // Un fallo de una captura previa no debe ocultar la imagen actual.\n            if ((this.reintentos[tipo] || 0) < 2) {\n                setTimeout(() => {\n                    if (this.ultima?.evidencia && this.urlImagen(tipo) === urlFallida) {\n                        this.recargarImagen(tipo);\n                    }\n                }, 700);\n                return;\n            }\n            this.fallos[tipo] = true;\n        },\n        decisionTexto(decision) { return this.textosDecision[decision] || decision },\n        duracion(ms) {\n            return ms === null || ms === undefined ? '—' : `${this.fmtNum.format(ms)} ms`;\n        },\n        porcentaje(valor) {\n            return `${this.fmtNum.format(Math.round(valor * 1000) / 10)} %`;\n        },\n        hora(marca) { return this.fmtHora.format(marca) },\n        iso(marca) { return new Date(marca).toISOString() },\n        hace(marca) {\n            if (!this.ahora || !marca) return '';\n            const segundos = Math.max(0, Math.round((this.ahora - marca) / 1000));\n            if (segundos < 60) return `hace ${segundos} s`;\n            const minutos = Math.round(segundos / 60);\n            if (minutos < 60) return `hace ${minutos} min`;\n            return `hace ${Math.round(minutos / 60)} h`;\n        },\n        textoMovimiento(movimiento) { return { ingreso: 'Ingreso', salida: 'Salida' }[movimiento] || movimiento }, alternarAudio() { this.audioActivado = !this.audioActivado; if (this.audioActivado) { this.hablar('Audio activado.'); } else if ('speechSynthesis' in window) { window.speechSynthesis.cancel(); } }, elegirVoz() { const voces = ('speechSynthesis' in window ? window.speechSynthesis.getVoices() : []).filter(v => /^es(-|_)/i.test(v.lang)); if (!voces.length) return null; const femeninas = ['maria', 'maría', 'lucia', 'lucía', 'paulina', 'monica', 'mónica', 'angelica', 'angélica', 'francisca', 'ximena', 'isabela', 'conchita', 'paloma', 'elena', 'valentina', 'camila', 'sofia', 'sofía', 'female', 'femenina', 'mujer']; const masculinas = ['juan', 'pablo', 'diego', 'carlos', 'alejandro', 'andres', 'andrés', 'miguel', 'male', 'masculino', 'hombre']; const puntaje = v => { const nombre = (v.name || '').toLowerCase(); const lang = (v.lang || '').toLowerCase(); let puntos = 0; if (femeninas.some(x => nombre.includes(x))) puntos += 40; if (masculinas.some(x => nombre.includes(x))) puntos -= 25; if (/natural|neural|online|premium/.test(nombre)) puntos += 12; if (lang === 'es-co') puntos += 10; else if (lang.startsWith('es-419') || lang.startsWith('es-mx')) puntos += 7; else if (lang.startsWith('es-')) puntos += 3; if (v.localService === false) puntos += 4; return puntos; }; return voces.slice().sort((a, b) => puntaje(b) - puntaje(a))[0] || null; }, hablar(texto) { if (!this.audioActivado || !texto || !('speechSynthesis' in window)) return; const voz = this.elegirVoz(); const mensaje = new SpeechSynthesisUtterance(texto); mensaje.lang = voz ? voz.lang : 'es-CO'; if (voz) mensaje.voice = voz; mensaje.rate = 0.98; mensaje.pitch = 1; window.speechSynthesis.cancel(); window.speechSynthesis.speak(mensaje); }, nombreOcr(motor) {\n            return { fastplate: 'FastPlate', tesseract: 'Tesseract', 'tesseract+easyocr': 'Tesseract + EasyOCR' }[motor] || motor;\n        },\n        origen(captura) {\n            if (captura.simulada) return 'Simulada';\n            if (captura.origen === 'automatico') return 'Automática';\n            if (captura.origen === 'manual') return 'Manual';\n            return 'Origen sin indicar';\n        }\n    }\n}\n</script>\n\n<style>\n.placas-panel {\n    --tx: #171717; --tx2: #525252; --tx3: #737373;\n    --line: #e4e4e4; --line2: #c9c9c9; --bg2: #fafafa;\n    --ok: #15803d; --bad: #b91c1c; --warn: #b45309; --focus: #166534;\n    position: relative;\n    width: 100%; min-width: 0; max-width: 1060px;\n    margin: 0 auto;\n    padding: 22px clamp(16px, 3vw, 34px) 36px;\n    color: var(--tx); background: transparent;\n    color-scheme: light;\n    font-family: system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif;\n    font-size: 15px; line-height: 1.45;\n    -webkit-tap-highlight-color: transparent;\n}\n.placas-panel a, .placas-panel button { touch-action: manipulation; }\n.placas-panel a:focus-visible, .placas-panel button:focus-visible,\n.placas-panel .placas-saltar:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }\n.placas-panel .placas-tabla:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }\n\n.placas-panel .placas-saltar, .placas-panel .placas-anuncio {\n    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;\n    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;\n}\n.placas-panel .placas-saltar:focus {\n    position: static; width: auto; height: auto; margin: 0 0 12px; clip: auto;\n    display: inline-block; padding: 6px 10px; border: 1px solid var(--line2);\n    border-radius: 6px; background: #fff; color: var(--tx); font-size: 13px;\n}\n\n.placas-panel .placas-top {\n    display: flex; align-items: flex-start; justify-content: space-between;\n    flex-wrap: wrap; gap: 10px 18px; padding-bottom: 16px;\n}\n.placas-panel h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -.01em; text-wrap: balance; }\n.placas-panel .placas-titulo p { margin: 2px 0 0; font-size: 13px; color: var(--tx2); }\n.placas-panel .placas-conexion {\n    display: inline-flex; align-items: center; gap: 8px; margin: 2px 0 0;\n    padding: 5px 11px; border: 1px solid var(--line2); border-radius: 999px;\n    background: #fff; font-size: 13px; font-weight: 600; color: var(--warn);\n}\n.placas-panel .placas-controles { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }\n.placas-panel .placas-control-btn { padding: 6px 12px; border: 1px solid var(--line2); border-radius: 999px; background: #fff; color: var(--tx); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }\n.placas-panel .placas-control-btn:hover { background: var(--bg2); }\n.placas-panel .placas-control-btn[aria-pressed=true] { border-color: var(--ok); color: var(--ok); }\n.placas-panel .placas-control-btn:disabled { opacity: .55; cursor: wait; }\n.placas-panel .placas-conexion .placas-punto { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }\n.placas-panel .placas-conexion[data-estado=\"conectado\"] { color: var(--ok); }\n.placas-panel .placas-conexion[data-estado=\"desconectado\"] { color: var(--bad); }\n\n.placas-panel .placas-seccion {\n    margin-top: 16px; padding: 18px 20px;\n    border: 1px solid var(--line); border-radius: 10px; background: #fff;\n}\n.placas-panel .placas-historial { padding-left: 0; padding-right: 0; overflow: hidden; }\n.placas-panel .placas-cabecera {\n    display: flex; align-items: baseline; justify-content: space-between;\n    flex-wrap: wrap; gap: 6px 16px;\n}\n.placas-panel .placas-cabecera-historial { padding: 0 20px 12px; }\n.placas-panel h2 {\n    margin: 0; font-size: 12px; font-weight: 650; letter-spacing: .09em;\n    text-transform: uppercase; color: var(--tx3); text-wrap: balance;\n}\n.placas-panel h2:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }\n.placas-panel .placas-hora, .placas-panel .placas-conteo {\n    margin: 0; font-size: 13px; color: var(--tx2); font-variant-numeric: tabular-nums;\n}\n.placas-panel .placas-hora time { color: var(--tx); font-weight: 600; }\n\n.placas-panel .placas-lectura {\n    display: grid; grid-template-columns: minmax(230px, .85fr) minmax(0, 1.15fr);\n    gap: 14px 34px; align-items: start; margin-top: 14px;\n}\n.placas-panel .placas-matricula {\n    margin: 0; overflow-wrap: anywhere;\n    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n    font-size: clamp(32px, 6vw, 52px); font-weight: 650; line-height: 1.06;\n    letter-spacing: .01em; font-variant-numeric: tabular-nums;\n}\n.placas-panel .placas-matricula[data-sin-lectura] {\n    font-family: inherit; font-size: 24px; font-weight: 600; color: var(--tx2); line-height: 1.3;\n}\n.placas-panel .placas-decision-linea { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; margin: 4px 0 0; }\n.placas-panel .placas-tentativa { font-size: 13px; font-weight: 500; color: var(--warn); }\n.placas-panel .placas-motivo { margin: 8px 0 0; font-size: 14px; color: var(--tx2); overflow-wrap: anywhere; }\n\n.placas-panel .placas-decision {\n    display: inline-flex; align-items: center; gap: 7px;\n    font-size: 15px; font-weight: 650; color: var(--tx3);\n}\n.placas-panel .placas-decision::before { content: \"\"; width: 9px; height: 9px; border-radius: 2px; background: currentColor; flex: none; }\n.placas-panel .placas-decision[data-decision=\"REGISTRADA\"] { color: var(--ok); }\n.placas-panel .placas-decision[data-decision=\"NO REGISTRADA\"] { color: var(--bad); }\n.placas-panel .placas-decision[data-decision=\"NO CONCLUYENTE\"] { color: var(--warn); }\n.placas-panel .placas-decision-tabla { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; white-space: nowrap; }\n\n.placas-panel .placas-meta {\n    display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));\n    gap: 14px 20px; margin: 18px 0 0; padding-top: 16px; border-top: 1px solid var(--line);\n}\n.placas-panel .placas-meta dt { font-size: 11px; font-weight: 650; letter-spacing: .07em; text-transform: uppercase; color: var(--tx3); }\n.placas-panel .placas-meta dd { margin: 3px 0 0; font-size: 14px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }\n.placas-panel .placas-id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }\n\n.placas-panel .placas-vacio { margin-top: 14px; padding: 16px; border: 1px dashed var(--line2); border-radius: 8px; color: var(--tx2); }\n.placas-panel .placas-vacio p { margin: 0; }\n.placas-panel .placas-vacio p + p { margin-top: 4px; }\n.placas-panel .placas-vacio strong { color: var(--tx); }\n.placas-panel .placas-vacio-historial { margin: 0 20px 16px; }\n\n.placas-panel .placas-fotos-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-top: 14px; }\n.placas-panel figure { min-width: 0; margin: 0; }\n.placas-panel .placas-pie-foto { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 8px; }\n.placas-panel figcaption { font-size: 13px; font-weight: 600; }\n.placas-panel .placas-abrir { font-size: 13px; color: var(--tx2); text-decoration: none; white-space: nowrap; }\n.placas-panel .placas-abrir:hover { color: var(--tx); text-decoration: underline; }\n.placas-panel .placas-imagen {\n    display: block; width: 100%; aspect-ratio: 16 / 10; overflow: hidden;\n    border: 1px solid var(--line); border-radius: 8px; background: #f4f4f4;\n}\n.placas-panel .placas-imagen:hover { border-color: var(--line2); }\n.placas-panel .placas-imagen[data-vista=\"recorte\"] { aspect-ratio: 3 / 1; }\n.placas-panel .placas-imagen img { display: block; width: 100%; height: 100%; object-fit: contain; }\n.placas-panel .placas-imagen-vacia { display: grid; place-items: center; padding: 14px; text-align: center; font-size: 13px; color: var(--tx2); }\n.placas-panel .placas-imagen-vacia p { margin: 0; }\n.placas-panel .placas-recargar {\n    margin-top: 10px; padding: 5px 11px; border: 1px solid var(--line2); border-radius: 6px;\n    background: #fff; color: var(--tx); font: inherit; font-size: 13px; cursor: pointer;\n}\n.placas-panel .placas-recargar:hover { background: var(--bg2); }\n\n.placas-panel .placas-tabla { overflow-x: auto; contain: inline-size; }\n.placas-panel table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; }\n.placas-panel th {\n    padding: 8px 20px; border-top: 1px solid var(--line); background: var(--bg2);\n    font-size: 11px; font-weight: 650; letter-spacing: .07em; text-transform: uppercase;\n    color: var(--tx3); white-space: nowrap;\n}\n.placas-panel td { padding: 11px 20px; border-top: 1px solid var(--line); vertical-align: top; }\n.placas-panel tbody tr { content-visibility: auto; contain-intrinsic-size: auto 54px; transition: background-color .12s ease; }\n.placas-panel tbody tr:hover { background: var(--bg2); }\n.placas-panel .placas-hora-tabla, .placas-panel .placas-proceso { white-space: nowrap; font-variant-numeric: tabular-nums; }\n.placas-panel .placas-matricula-tabla {\n    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n    font-size: 15px; font-weight: 650; overflow-wrap: anywhere;\n}\n.placas-panel .placas-id-sub { display: block; margin-top: 2px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: var(--tx3); overflow-wrap: anywhere; }\n.placas-panel .placas-origen-tabla { color: var(--tx2); white-space: nowrap; }\n\n@media (max-width: 720px) {\n    .placas-panel .placas-lectura { grid-template-columns: minmax(0, 1fr); }\n    .placas-panel .placas-fotos-grid { grid-template-columns: minmax(0, 1fr); }\n    .placas-panel table { min-width: 620px; }\n    .placas-panel .placas-seccion { padding: 16px; }\n    .placas-panel .placas-cabecera-historial { padding-left: 16px; padding-right: 16px; }\n    .placas-panel th, .placas-panel td { padding-left: 16px; padding-right: 16px; }\n}\n@media (prefers-reduced-motion: reduce) {\n    .placas-panel *, .placas-panel *::before, .placas-panel *::after {\n        animation: none !important; transition: none !important;\n    }\n}\n</style>\n",
+        "storeOutMessages": true,
+        "passthru": false,
+        "resendOnRefresh": true,
+        "templateScope": "local",
+        "className": "",
+        "x": 710,
+        "y": 100,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "1c0727a3cdabf0a6",
+        "type": "ui-base",
+        "name": "Monitoreo de placas",
+        "path": "/dashboard",
+        "appIcon": "",
+        "includeClientData": false,
+        "acceptsClientConfig": [],
+        "showPathInSidebar": false,
+        "headerContent": "none",
+        "navigationStyle": "none",
+        "titleBarStyle": "hidden",
+        "showReconnectNotification": true,
+        "notificationDisplayTime": 3,
+        "showDisconnectNotification": true
+    },
+    {
+        "id": "1c0727a3cdabf0a7",
+        "type": "ui-page",
+        "name": "Monitor de placas",
+        "ui": "1c0727a3cdabf0a6",
+        "path": "/placas",
+        "icon": "car",
+        "layout": "grid",
+        "theme": "1c0727a3cdabf0a9",
+        "breakpoints": [
+            {
+                "name": "Default",
+                "px": "0",
+                "cols": "3"
+            },
+            {
+                "name": "Tablet",
+                "px": "576",
+                "cols": "6"
+            },
+            {
+                "name": "Small Desktop",
+                "px": "768",
+                "cols": "9"
+            },
+            {
+                "name": "Desktop",
+                "px": "1024",
+                "cols": "12"
+            }
+        ],
+        "order": 1,
+        "className": "",
+        "visible": true,
+        "disabled": false
+    },
+    {
+        "id": "1c0727a3cdabf0a8",
+        "type": "ui-group",
+        "name": "Lecturas",
+        "page": "1c0727a3cdabf0a7",
+        "width": 12,
+        "height": 1,
+        "order": 1,
+        "showTitle": false,
+        "className": "",
+        "visible": true,
+        "disabled": false,
+        "groupType": "default"
+    },
+    {
+        "id": "1c0727a3cdabf0a9",
+        "type": "ui-theme",
+        "name": "Placas",
+        "colors": {
+            "surface": "#f7f7f7",
+            "primary": "#166534",
+            "bgPage": "#f7f7f7",
+            "groupBg": "#f7f7f7",
+            "groupOutline": "#f7f7f7"
+        },
+        "sizes": {
+            "pagePadding": "0px",
+            "groupGap": "0px",
+            "groupBorderRadius": "0px",
+            "widgetGap": "0px",
+            "density": "default"
+        }
+    },
+    {
+        "id": "1c0727a3cdabf0aa",
+        "type": "mqtt-broker",
+        "name": "Mosquitto del proyecto",
+        "broker": "placas-mqtt",
+        "port": 1883,
+        "clientid": "",
+        "autoConnect": true,
+        "usetls": false,
+        "protocolVersion": 4,
+        "keepalive": 60,
+        "cleansession": true,
+        "birthTopic": "",
+        "closeTopic": "",
+        "willTopic": ""
+    },
+    {
+        "id": "1c0727a3cdabf0a2",
+        "type": "mqtt in",
+        "z": "1c0727a3cdabf0a1",
+        "name": "Decisiones y evidencia",
+        "topic": "iot/final/placas/decisiones",
+        "qos": "1",
+        "datatype": "json",
+        "broker": "1c0727a3cdabf0aa",
+        "nl": false,
+        "rap": true,
+        "rh": 2,
+        "inputs": 0,
+        "x": 165,
+        "y": 80,
+        "wires": [
+            [
+                "1c0727a3cdabf0a4"
+            ]
+        ]
     }
-  },
-  {
-    "id": "1c0727a3cdabf0aa",
-    "type": "mqtt-broker",
-    "name": "Mosquitto del proyecto",
-    "broker": "placas-mqtt",
-    "port": 1883,
-    "clientid": "",
-    "autoConnect": true,
-    "usetls": false,
-    "protocolVersion": 4,
-    "keepalive": 60,
-    "cleansession": true,
-    "birthTopic": "",
-    "closeTopic": "",
-    "willTopic": ""
-  },
-  {
-    "id": "1c0727a3cdabf0a2",
-    "type": "mqtt in",
-    "z": "1c0727a3cdabf0a1",
-    "name": "Decisiones y evidencia",
-    "topic": "iot/final/placas/decisiones",
-    "qos": "1",
-    "datatype": "json",
-    "broker": "1c0727a3cdabf0aa",
-    "nl": false,
-    "rap": true,
-    "rh": 2,
-    "inputs": 0,
-    "x": 165,
-    "y": 80,
-    "wires": [
-      [
-        "1c0727a3cdabf0a4"
-      ]
-    ]
-  }
 ]

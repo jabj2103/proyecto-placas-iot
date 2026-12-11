@@ -76,6 +76,9 @@ Para placas pequeñas o lejanas, si `320,640` no encuentra cajas la API intenta 
 | [`analizar_metricas.py`](work/analizar_metricas.py) | Resume los CSV de captura automática, agrupa fotogramas en pasos y muestra cuántos cuadros se capturaron por vehículo. |
 | [`PROTOCOLO_PRUEBA_OPALINA.md`](work/PROTOCOLO_PRUEBA_OPALINA.md) | Protocolo para probar con placas impresas en papel mate: configuración, arranque, bloques estático y en movimiento. |
 | [`comparar_escalas.py`](work/comparar_escalas.py) | A/B de los órdenes `640,320` y `320,640` de YOLO sobre las 60 capturas: exactitud y tiempo de detección. |
+| [`prueba_estres_fila.py`](work/prueba_estres_fila.py) | Simula 10 vehículos separados 1 m: mide `/capture` + API en vivo y replay de 10 matrículas conocidas; pausa y restaura la captura automática. Escribe un CSV en `resultados/locales/`. |
+| [`barrido_camara_tiempo.py`](work/barrido_camara_tiempo.py) | A/B de resolución, calidad y exposición por `/control`: 10 capturas por configuración con `jpeg_ms`, `api_ms` y ciclo. |
+| [`validar_resolucion_ocr.py`](work/validar_resolucion_ocr.py) | Re-encodea las 60 capturas controladas a cada resolución/calidad y comprueba exactitud del OCR antes de fijar la cámara. |
 | [`ajustar_camara.py`](work/ajustar_camara.py) | Fija resolución, calidad, exposición y AGC de la ESP32-CAM por HTTP y cronometra `/capture` directo. |
 
 El recorrido de una foto se describe en [Flujo de la API](outputs/Flujo_API_placas.md). Los controles de cámara están en [`CameraWebServerPlacas/`](outputs/CameraWebServerPlacas/). El broker y Node-RED se configuran en [`compose.yaml`](compose.yaml) y el panel se importa con [`flows_placas.json`](outputs/flows_placas.json). Se incluyó una [planilla vacía](outputs/Protocolo_pruebas_placas_luz_fija.xlsx) para nuevas pruebas.
@@ -128,6 +131,8 @@ Para repetir la prueba se reenvían los JPEG originales a `POST /capturas` con e
 
 1. Inicia los servicios con `docker compose up -d`. Si ya estás ejecutando Mosquitto o Node-RED en los puertos `18884` o `1880`, usa los servicios existentes con la misma configuración o libera esos puertos antes de iniciar Compose.
 2. En [el editor de Node-RED](http://127.0.0.1:1880), abre **Manage palette → Install** e instala `@flowfuse/node-red-dashboard`. Importa `outputs/flows_placas.json` desde **Import** y pulsa **Deploy**. Abre [el panel de placas](http://127.0.0.1:1880/dashboard/placas) en el mismo portátil que ejecuta la API.
+
+Para abrir el panel desde el teléfono (misma LAN o Tailscale), define `PLACAS_BIND=0.0.0.0` en un `.env` local antes de `docker compose up -d`, arranca la API con `--host 0.0.0.0` y `PLACAS_CORS_ORIGENES=http://<IP-Tailscale-del-PC>:1880`. El panel construye la URL de la API con el host desde el que se abrió, y `/evidencias` solo sirve imágenes a clientes de redes locales (loopback, LAN privada o Tailscale).
 3. Abre una terminal en la raíz del repositorio y arranca la API con los comandos de tu sistema. La configuración de ejemplo usa FastPlateOCR, la base sintética y una carpeta nueva para las evidencias.
 
    **Windows · PowerShell**
@@ -186,7 +191,13 @@ Con `PLACAS_AUDIO_SERVIDOR=1`, cada evento suena por el altavoz del computador d
 
 Para medir el rendimiento de la captura automática, añade `$env:PLACAS_AUTO_METRICAS = '1'` en PowerShell o `export PLACAS_AUTO_METRICAS=1` en Bash antes de iniciar Uvicorn. La consola muestra los tiempos medios de descarga del JPEG, análisis, guardado y publicación MQTT. En `EVIDENCIAS_DIR` se escribe `metricas-auto-<sesión>.csv` aproximadamente cada 15 segundos y al detener Uvicorn con **Ctrl+C**. El CSV incluye los intentos fallidos y los cuadros que no generaron eventos. [Detalle de las mediciones](outputs/Flujo_API_placas.md#medición-en-modo-automático)
 
-Para volver al arranque manual, detén Uvicorn, elimina `PLACAS_CAMARA_URL` con `Remove-Item Env:PLACAS_CAMARA_URL` en PowerShell o `unset PLACAS_CAMARA_URL` en Bash y vuelve a iniciar la API.
+### Botones del panel y control en caliente
+
+El panel tiene tres controles: **Iniciar/Detener automática**, **Audio servidor** y **Voz navegador**. Los dos primeros llaman a `POST /modo-automatico` (`{"activar": true|false}`) y `POST /audio-servidor` (`{"activado": true|false}`); el estado se lee de `GET /health`, que ahora incluye `audio_servidor`. No hace falta reiniciar la API para cambiarlos. El audio del servidor está **activado por defecto** (`PLACAS_AUDIO_SERVIDOR=1`); con `PLACAS_AUDIO_SERVIDOR=0` arranca apagado. Para no oírlo duplicado, la voz del navegador arranca desactivada y se enciende solo con su botón.
+
+También se puede activar la automática sin variables de entorno con `POST /modo-automatico` y `{"activar": true, "camara_url": "http://192.168.1.20"}`. El firmware quedó en **SVGA 800×600 con `quality=40`** y exposición automática: con HD/q50 el ciclo mediano era 2.749 ms y con SVGA/q40 bajó a 0.923-1.979 ms según la sesión, conservando **60/60 exactas** en el corpus controlado (`work/barrido_camara_tiempo.py` y `work/validar_resolucion_ocr.py`). `PLACAS_CAMARA_TIMEOUT_S=8` evita que un JPEG colgado bloquee el bucle 30 s; los picos siguen existiendo y se descartan con reintento.
+
+Para volver al arranque manual, detén Uvicorn, elimina `PLACAS_CAMARA_URL` con `Remove-Item Env:PLACAS_CAMARA_URL` en PowerShell o `unset PLACAS_CAMARA_URL` en Bash y vuelve a iniciar la API, o pulsa **Detener automática** en el panel.
 
 ## Comprobar el estado de la API
 
