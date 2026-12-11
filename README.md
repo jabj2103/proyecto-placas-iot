@@ -160,6 +160,26 @@ Para abrir el panel desde el teléfono (misma LAN o Tailscale), define `PLACAS_B
 4. En `outputs/CameraWebServerPlacas`, copia `config_ejemplo.h` como `config_local.h`. Completa el nombre de tu Wi‑Fi, su contraseña y la URL de la API en esa copia. Usa la IP del portátil que alcanza la cámara, por ejemplo `http://192.168.1.20:8000/capturas`. Git ignora `config_local.h`. Abre `CameraWebServerPlacas.ino` en Arduino IDE y selecciona **AI Thinker ESP32-CAM** del paquete de placas ESP32 de Espressif. La versión de referencia del paquete es `3.3.10`.
 5. Carga el sketch, abre el monitor serie a `115200` y entra a la IP que imprime la cámara. Cámara y portátil deben estar en la misma red de pruebas. Selecciona **SXGA (1280 × 1024)** para replicar el bloque y detén el stream antes de pulsar **Capturar y enviar**. La respuesta JSON debe indicar `ocr: "fastplate"`. El evento llega a `iot/final/placas/decisiones` y el panel muestra la imagen anotada y el recorte cuando estén disponibles. Las evidencias nuevas quedan en `resultados/locales/evidencias`.
 
+### Prueba con hotspot del teléfono (cámara + PC fuera de casa)
+
+El firmware ahora soporta **dos redes**: primaria (casa) y secundaria (hotspot del teléfono). Para probar el sistema fuera de casa con datos móviles:
+
+1. **Configura el hotspot** en tu teléfono (SSID `Haider`, contraseña `Haider01`).
+2. **Conecta el PC al hotspot** y averigua su IP en esa red (Linux/macOS: `ip -4 addr show scope global | grep -v docker | grep inet`; Windows: `ipconfig`). Anota la IP del PC en el hotspot (p. ej., `192.168.43.100`).
+3. **Edita `config_local.h`** (ignorado por Git) con los datos ya definidos:
+   ```cpp
+   #define PLACAS_WIFI_SSID_PRIMARY "Paola wifi"
+   #define PLACAS_WIFI_PASSWORD_PRIMARY "Paola23Haider@"
+   #define PLACAS_WIFI_SSID_SECONDARY "Haider"
+   #define PLACAS_WIFI_PASSWORD_SECONDARY "Haider01"
+   #define PLACAS_API_URL "http://<IP_DEL_PC_EN_HOTSPOT>:8000/capturas"
+   ```
+   La cámara intentará conectar a la red primaria; si no está disponible (fuera de casa), saltará a la secundaria automáticamente.
+4. **Flashea la cámara** con el sketch actualizado.
+5. **Enciende la cámara** con la powerbank (5 V / 2 A, cable corto). El monitor serie mostrará a qué red se conectó y su IP.
+6. **En el PC**, arranca la API y los servicios como de costumbre. La API ya escucha en `0.0.0.0:8000` y acepta clientes de la LAN del hotspot. El dashboard se abre desde el teléfono por Tailscale: `http://100.111.108.82:1880/dashboard/placas` (tu IP Tailscale puede variar; mira `tailscale ip -4` en el PC).
+7. **Consumo de datos**: a SVGA `quality=40` cada foto pesa ~20–40 KB. En modo automático (1 foto cada 2 s) son ~50–100 MB/hora. Ajusta el intervalo si tu plan de datos es limitado.
+
 Para usar Tesseract, instala el ejecutable con el idioma `eng`, establece `PLACAS_OCR_MOTOR=tesseract` y reinicia Uvicorn. Si el ejecutable queda fuera del `PATH`, configura `TESSERACT_EXE` con su ruta. La confirmación lateral requiere además `easyocr==1.7.2`, sus pesos de inglés en caché y `PLACAS_OCR_LATERAL=1`. La consola de la API indica el modo activo en las respuestas.
 
 Para iniciar la captura guiada, usa `& $python .\outputs\Captura_guiada_placas.py` en PowerShell o `python outputs/Captura_guiada_placas.py` desde el entorno activado en Linux. Crea `resultados/locales/`, copia allí la planilla vacía, selecciónala en la ventana e indica la IP de CameraWebServer. Si elegiste una ruta de evidencias distinta de `resultados/locales/evidencias`, configura el mismo `EVIDENCIAS_DIR` en la terminal que abre la herramienta.

@@ -19,7 +19,8 @@ import httpx
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--camara", default="http://192.168.1.24")
-    ap.add_argument("--framesize", type=int, default=12, help="12 = SXGA 1280x1024")
+    # Ojo: el enum creció en el core 3.3.12 (HD ya no es 11 sino 13).
+    ap.add_argument("--framesize", type=int, default=14, help="13 = HD 1280x720, 14 = SXGA 1280x1024")
     ap.add_argument("--quality", type=int, default=10)
     ap.add_argument("--aec", type=int, choices=(0, 1), default=0, help="0 = exposición manual")
     ap.add_argument("--agc", type=int, choices=(0, 1), default=0)
