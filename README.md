@@ -164,15 +164,15 @@ Para abrir el panel desde el teléfono (misma LAN o Tailscale), define `PLACAS_B
 
 El firmware soporta **dos redes**: el **hotspot del teléfono** (prioridad 1) y la red de casa (prioridad 2). Para probar el sistema fuera de casa con datos móviles:
 
-1. **Configura el hotspot** en tu teléfono (SSID `Haider`, contraseña `Haider01`).
+1. **Configura el hotspot** en tu teléfono (con el nombre y la clave que configures en `config_local.h`, paso 3).
 2. **Conecta el PC al hotspot** y averigua su IP en esa red (Linux/macOS: `ip -4 addr show scope global | grep -v docker | grep inet`; Windows: `ipconfig`). En la prueba del 2026-12-10 el PC quedó en `10.145.125.216` y la cámara en `10.145.125.154` (la IP de la cámara la asigna el teléfono por DHCP y puede variar: búscala en la red del hotspot o en el monitor serie, y apúntala en `PLACAS_CAMARA_URL` al arrancar la API).
 3. **Edita `config_local.h`** (ignorado por Git) con la IP del PC en el hotspot y los datos de ambas redes:
    ```cpp
-   #define PLACAS_WIFI_SSID_PRIMARY "Paola wifi"
-   #define PLACAS_WIFI_PASSWORD_PRIMARY "Paola23Haider@"
-   #define PLACAS_WIFI_SSID_SECONDARY "Haider"
-   #define PLACAS_WIFI_PASSWORD_SECONDARY "Haider01"
-   #define PLACAS_API_URL "http://10.145.125.216:8000/capturas"
+   #define PLACAS_WIFI_SSID_PRIMARY "TU_RED_WIFI"
+   #define PLACAS_WIFI_PASSWORD_PRIMARY "TU_CLAVE_WIFI"
+   #define PLACAS_WIFI_SSID_SECONDARY "TU_HOTSPOT_SSID"
+   #define PLACAS_WIFI_PASSWORD_SECONDARY "TU_HOTSPOT_PASS"
+   #define PLACAS_API_URL "http://IP_DEL_PORTATIL:8000/capturas"
    ```
    La cámara intenta **primero el hotspot**; si no lo encuentra, salta a la red de casa. Las dos credenciales quedan grabadas en el firmware, así que no hay que reflashear al volver a casa.
 4. **Flashea la cámara** con el sketch actualizado.
@@ -190,6 +190,18 @@ Con todo ya preparado una vez (`.venv`, modelos con `preparar_modelos.py`, firmw
 ```
 
 `iniciar_demo.sh` localiza la ESP32-CAM en la red del hotspot (IP indicada con `--camara-ip`, la última conocida o un barrido de la subred buscando `/status`), reutiliza la API si ya está sana (`--reiniciar-api` la arranca de nuevo) y deja el registro de arranque en `/tmp/placas-demo/api.log`. Con `./iniciar_demo.sh --help` se muestra el detalle de opciones.
+
+### Probar el sistema en otro PC o en otra red
+
+Los scripts de inicio y apagado cubren el arranque en un PC Linux ya preparado. En un equipo nuevo, o con otra Wi-Fi/hotspot, hay una preparación previa de una sola vez:
+
+1. **Código y dependencias.** Clona el repositorio, cambia a la rama del PR (`mejoras/plan-de-trabajo`), crea el entorno virtual, instala `requirements.txt` y ejecuta `preparar_modelos.py` una vez (descarga los modelos; necesita internet). Necesitas Docker con Compose en ejecución. En Windows sigue los pasos manuales de PowerShell de este README (o usa WSL2), porque los scripts asumen Linux (`ip`, `ss`, `xargs`). La base de prueba ya viene en el repo; para registrar otras placas, inserta filas en la tabla `placas` de `resultados/bloque_controlado/placas_controlado.db` (solo guarda la matrícula).
+2. **Primera vez en Node-RED.** Los scripts **no** importan el flujo: la primera vez debes hacer `docker compose up -d`, instalar `@flowfuse/node-red-dashboard` desde **Manage palette**, importar `outputs/flows_placas.json` y pulsar **Deploy**. Si además quieres abrir el panel desde el teléfono u otro equipo, crea antes un `.env` local (ignorado por Git) con `PLACAS_BIND=0.0.0.0`.
+3. **Cámara con tus propias redes.** Copia `outputs/CameraWebServerPlacas/config_ejemplo.h` como `config_local.h` y completa ahí: red **secundaria** = hotspot de tu teléfono, red **primaria** = Wi-Fi de tu casa, y `PLACAS_API_URL` con la IP que tendrá el PC en la red de pruebas. Flashea el sketch en **AI Thinker ESP32-CAM**. La ESP32-CAM solo admite **2,4 GHz**: si usas hotspot, configúralo en banda 2,4 GHz. La cámara elige red solo al arrancar/reiniciar (hotspot primero; si no está, la casa), así que si cambias un SSID, una clave o la IP del PC del modo manual, hay que reflashear.
+4. **Escenario de prueba.** El PC y la cámara deben estar en la **misma red y alcanzarse entre sí** (sin aislamiento de clientes ni *AP isolation*). En tu casa: misma LAN y `./iniciar_demo.sh`, que descubre la cámara buscando `/status` en la subred. Con tu hotspot: conecta el PC a tu hotspot, enciende la cámara y ejecuta `./iniciar_demo.sh` (añade `--camara-ip <IP>` si quieres fijar la que le asignó el DHCP). Las IP por DHCP pueden variar entre sesiones: no dependas de la IP de otra prueba.
+5. **Uso y apagado.** Abre la URL del panel que imprime el script (deja el volumen del PC arriba: el único audio es el del servidor) y, al terminar, `./apagar_demo.sh`.
+
+Problemas típicos en otro entorno: si no encuentra la cámara, revisa que esté encendida, en la misma red, en 2,4 GHz y sin aislamiento (también puedes ver su IP en el router/hotspot o en el monitor serie); si el panel se ve vacío, falta importar el flujo (paso 2); si el teléfono abre el panel pero no cargan las imágenes, revisa `PLACAS_BIND`, la IP actual del PC en `PLACAS_CORS_ORIGENES` y el firewall (puertos `8000` y `1880`). Con datos móviles, el modo automático consume unos 50–100 MB/h a SVGA `quality=40`.
 
 Para usar Tesseract, instala el ejecutable con el idioma `eng`, establece `PLACAS_OCR_MOTOR=tesseract` y reinicia Uvicorn. Si el ejecutable queda fuera del `PATH`, configura `TESSERACT_EXE` con su ruta. La confirmación lateral requiere además `easyocr==1.7.2`, sus pesos de inglés en caché y `PLACAS_OCR_LATERAL=1`. La consola de la API indica el modo activo en las respuestas.
 
